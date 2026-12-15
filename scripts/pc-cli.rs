@@ -478,6 +478,20 @@ fn http_json(
         return Err(format!("error: cannot write curl config: {err}"));
     }
 
+    // Pre-create the response body as 0600/create_new (same as the token
+    // path): curl -o would otherwise create it with umask-default
+    // permissions in the shared temp dir, exposing API responses to other
+    // local users and following a pre-planted symlink.
+    if let Err(err) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&body_path)
+    {
+        let _ = fs::remove_file(&cfg_path);
+        return Err(format!("error: cannot create response file: {err}"));
+    }
+
     let mut cmd = Command::new("curl");
     cmd.args(["-q", "-sS", "--max-time", "110", "-K"])
         .arg(&cfg_path)
@@ -498,15 +512,21 @@ fn http_json(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("error: cannot run curl: {err}"))?;
+        .map_err(|err| {
+            let _ = fs::remove_file(&cfg_path);
+            let _ = fs::remove_file(&body_path);
+            format!("error: cannot run curl: {err}")
+        })?;
     if let Some(payload) = payload
         && let Some(mut stdin) = child.stdin.take()
     {
         let _ = stdin.write_all(payload.to_string().as_bytes());
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("error: curl failed: {err}"))?;
+    let output = child.wait_with_output().map_err(|err| {
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_file(&body_path);
+        format!("error: curl failed: {err}")
+    })?;
     let _ = fs::remove_file(&cfg_path);
 
     if !output.status.success() {
