@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily X link ingest at 19:10
+
+[Timer]
+OnCalendar=*-*-* 19:10:00
+Persistent=true
+RandomizedDelaySec=600
+Unit=dsh-x-ingest.service
+
+[Install]
+WantedBy=timers.target
