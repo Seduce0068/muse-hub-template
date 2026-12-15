@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
 """tools.jsonl から tool-candidates.md を生成する。手書きを廃止してドリフトを防ぐ。"""
-import json, pathlib
+import json, pathlib, sys
 
 root = pathlib.Path(__file__).resolve().parent.parent
-tools = [json.loads(l) for l in (root / "x-knowledge/tools.jsonl").read_text(encoding="utf-8").split("\n") if l.strip()]
+tools = []
+try:
+    _tools_text = (root / "x-knowledge/tools.jsonl").read_text(encoding="utf-8")
+except OSError as e:
+    print(f"tools.jsonl が読めない: {e}", file=sys.stderr)
+    sys.exit(1)
+for _lineno, _line in enumerate(_tools_text.split("\n"), 1):
+    if not _line.strip():
+        continue
+    try:
+        tools.append(json.loads(_line))
+    except json.JSONDecodeError as e:
+        print(f"tools.jsonl:{_lineno}: JSON不正 ({e.msg})", file=sys.stderr)
+        sys.exit(1)
 
 health_jp = {"viable": "健全", "caution": "注意", "blocked": "不可"}
 decision_jp = {

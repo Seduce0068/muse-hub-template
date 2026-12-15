@@ -5,6 +5,25 @@ import json, pathlib, re, sys
 root = pathlib.Path(__file__).resolve().parent.parent
 errors = []
 
+
+def load_jsonl(path):
+    """JSONL を行単位で読み、不正行は例外でなく errors へ記録して継続する。"""
+    records = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        errors.append(f"読めない: {path} ({e.strerror or e})")
+        return records
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            errors.append(f"{path.name}:{lineno}: JSON不正 ({e.msg})")
+    return records
+
+
 # 1. index.md に書かれたパスが存在するか
 index = (root / "index.md").read_text(encoding="utf-8")
 for m in re.finditer(r"`([a-zA-Z0-9_./-]+\.(?:md|jsonl|py))`", index):
@@ -12,7 +31,10 @@ for m in re.finditer(r"`([a-zA-Z0-9_./-]+\.(?:md|jsonl|py))`", index):
     # パス区切りを含むものだけ実ファイル参照として検査する（表内のファイル名は文脈依存）
     if "/" not in ref:
         continue
-    p = root / ref
+    p = (root / ref).resolve()
+    if not p.is_relative_to(root):
+        errors.append(f"index.md の参照がリポジトリ範囲外: {ref}")
+        continue
     if not p.exists():
         errors.append(f"index.md の参照先が無い: {ref}")
 
@@ -23,40 +45,44 @@ kinds = {"artifact", "catalog", "pattern", "evidence", "noise"}
 stages = {"none", "post_fetched", "api_verified", "primary_verified"}
 seen = set()
 recs = []
-for line in (root / "x-knowledge/records.jsonl").read_text(encoding="utf-8").split("\n"):
-    if not line.strip():
+for r in load_jsonl(root / "x-knowledge/records.jsonl"):
+    if not isinstance(r, dict):
+        errors.append(f"records: レコードがオブジェクトでない: {type(r).__name__}")
         continue
-    r = json.loads(line)
     recs.append(r)
     missing = required - set(r)
     if missing:
         errors.append(f"{r.get('tweet_id')}: キー不足 {missing}")
+    if "tweet_id" not in r:
+        continue
     if r["tweet_id"] in seen:
         errors.append(f"{r['tweet_id']}: tweet_id 重複")
     seen.add(r["tweet_id"])
-    if r["kind"] not in kinds:
-        errors.append(f"{r['tweet_id']}: kind が不正 {r['kind']}")
-    if r["verification_stage"] not in stages:
-        errors.append(f"{r['tweet_id']}: verification_stage が不正 {r['verification_stage']}")
-    if not isinstance(r["target"], list):
+    if r.get("kind") not in kinds:
+        errors.append(f"{r['tweet_id']}: kind が不正 {r.get('kind')}")
+    if r.get("verification_stage") not in stages:
+        errors.append(f"{r['tweet_id']}: verification_stage が不正 {r.get('verification_stage')}")
+    if not isinstance(r.get("target"), list):
         errors.append(f"{r['tweet_id']}: target が配列でない")
     # primary_verified なのに一次URL が無いものはエラー
-    if r["verification_stage"] == "primary_verified" and not r.get("extracted_urls"):
+    if r.get("verification_stage") == "primary_verified" and not r.get("extracted_urls"):
         errors.append(f"{r['tweet_id']}: primary_verified なのに extracted_urls が空")
 
 # 3. tools.jsonl の source_tweet_ids が records に存在するか
-tids = {r["tweet_id"] for r in recs}
-tools = [json.loads(l) for l in (root / "x-knowledge/tools.jsonl").read_text(encoding="utf-8").split("\n") if l.strip()]
+tids = {r["tweet_id"] for r in recs if isinstance(r, dict) and "tweet_id" in r}
+tools = load_jsonl(root / "x-knowledge/tools.jsonl")
 for t in tools:
+    if not isinstance(t, dict):
+        continue
     for tid in t.get("source_tweet_ids", []):
         if tid not in tids:
-            errors.append(f"{t['repo']}: source_tweet_id {tid} が records に無い")
+            errors.append(f"{t.get('repo')}: source_tweet_id {tid} が records に無い")
 
 # 4. rejected.jsonl が records と混ざっていないか
-rej = [json.loads(l) for l in (root / "x-knowledge/rejected.jsonl").read_text(encoding="utf-8").split("\n") if l.strip()]
+rej = load_jsonl(root / "x-knowledge/rejected.jsonl")
 for r in rej:
-    if r["tweet_id"] in seen:
-        errors.append(f"{r['tweet_id']}: records と rejected に重複")
+    if isinstance(r, dict) and r.get("tweet_id") in seen:
+        errors.append(f"{r.get('tweet_id')}: records と rejected に重複")
 
 if errors:
     print(f"NG: {len(errors)} 件", file=sys.stderr)
