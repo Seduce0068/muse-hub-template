@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Gemini Task VM bootstrap for pc-cli and remote-mcp (Rust implementations).
+# The VM starts with nothing installed, so installation is mandatory
+# either way; this script always installs the Rust toolchain (rustup,
+# minimal profile) and rust-script when missing, then fetches the
+# canonical Rust ports (scripts/pc-cli.rs and scripts/remote-mcp.rs) from
+# the public muse-hub repository into ~/.cargo/bin (a directory observed
+# to survive VM re-initialisation alongside ~/.config/gh) using the
+# existing `gh` login. The Python version (scripts/pc-cli) remains in the
+# repository as a reference implementation but is no longer used here.
+# Idempotent; never prints secret values. Bash is used because the
+# bootstrap must run before any Rust toolchain exists.
+set -euo pipefail
+
+# Pin the toolchain roots explicitly. rustup and cargo both honour these
+# variables, so an inherited value from the caller's environment cannot
+# scatter the install outside the directories that survive VM
+# re-initialisation. Without this, a wrapper that exports e.g.
+# CARGO_HOME=/tmp/cargo would silently produce a non-persistent install.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+export PATH="$CARGO_HOME/bin:$PATH"
+
+mkdir -p "$CARGO_HOME/bin" "$HOME/.config/cloudflare"
+
+fetch_script() { # $1 = repo file path, $2 = destination
+  gh api "repos/<owner>/muse-hub-template/contents/$1" --jq .content | base64 -d > "$2"
+}
+
+# 1. Rust toolchain via rustup (minimal profile) when cargo is missing.
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "pc-cli-bootstrap: installing Rust toolchain (rustup minimal)..." >&2
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --no-modify-path
+  [ -f "$CARGO_HOME/env" ] && . "$CARGO_HOME/env"
+fi
+command -v cargo >/dev/null 2>&1 || { echo "pc-cli-bootstrap: cargo unavailable after install" >&2; exit 1; }
+
+# 2. rust-script runner when missing.
+if ! command -v rust-script >/dev/null 2>&1; then
+  echo "pc-cli-bootstrap: installing rust-script via cargo..." >&2
+  cargo install rust-script --locked
+fi
+command -v rust-script >/dev/null 2>&1 || { echo "pc-cli-bootstrap: rust-script unavailable after install" >&2; exit 1; }
+
+# 3. Canonical Rust implementations + launchers. Both scripts are installed
+#    side by side so a single bootstrap keeps the CLI surface consistent.
+install_launcher() { # $1 = repo file name, $2 = command name
+  local source="scripts/$1"
+  local target="$CARGO_HOME/bin/$1"
+  fetch_script "$source" "$target"
+  chmod 600 "$target"
+  printf '#!/usr/bin/env bash\nexec rust-script "%s" "$@"\n' "$target" \
+    > "$CARGO_HOME/bin/$2"
+  chmod 700 "$CARGO_HOME/bin/$2"
+}
+
+install_launcher pc-cli.rs pc-cli
+install_launcher remote-mcp.rs remote-mcp
+
+# Token supply: prefer the VM secret env at runtime; only materialise the
+# env file (0600) when the env value is present. Never echo the value.
+if [ -n "${PC_CLI_TOKEN:-}" ] && [ ! -f "$HOME/.config/cloudflare/pc-bridge-cli.env" ]; then
+  (umask 077; printf 'CLI_TOKEN=%s\n' "$PC_CLI_TOKEN" > "$HOME/.config/cloudflare/pc-bridge-cli.env")
+  chmod 600 "$HOME/.config/cloudflare/pc-bridge-cli.env"
+fi
+
+# Best effort: keep ~/.local/bin symlinks for tools that look there.
+mkdir -p "$HOME/.local/bin" 2>/dev/null || true
+ln -sf "$CARGO_HOME/bin/pc-cli" "$HOME/.local/bin/pc-cli" 2>/dev/null || true
+ln -sf "$CARGO_HOME/bin/remote-mcp" "$HOME/.local/bin/remote-mcp" 2>/dev/null || true
+
+# Persist PATH via the cargo env file if it exists (idempotent append).
+if [ -f "$CARGO_HOME/env" ] && ! grep -Fq ". \"$CARGO_HOME/env\"" "$HOME/.bashrc" 2>/dev/null; then
+  printf '\n[ -f "%s/env" ] && . "%s/env"\n' "$CARGO_HOME" "$CARGO_HOME" >> "$HOME/.bashrc"
+fi
+
+if "$CARGO_HOME/bin/pc-cli" tools >/dev/null 2>&1; then
+  echo "pc-cli:OK"
+else
+  echo "pc-cli:FAIL (exit=$?)"
+  exit 1
+fi
+
+if "$CARGO_HOME/bin/remote-mcp" servers >/dev/null 2>&1; then
+  echo "remote-mcp:OK"
+else
+  echo "remote-mcp:FAIL (exit=$?)"
+fi

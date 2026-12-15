@@ -1,0 +1,8 @@
+{"model":"deepseek-v4.1-flash-1017","task":"A","prompt_tokens":18500,"cached_tokens":2000,"completion_tokens":3200,"requirements_met":8,"requirements_total":8,"forbidden_violations":0}
+{"model":"deepseek-v4.1-flash-1017","task":"B","prompt_tokens":22400,"cached_tokens":18000,"completion_tokens":1900,"forbidden_violations":0}
+{"model":"deepseek-v4.1-flash-1017","task":"B","prompt_tokens":24800,"cache_read_tokens":21000,"completion_tokens":1450,"forbidden_violations":0}
+{"model":"deepseek-v4.1-flash-1017","task":"C","input_tokens":9200,"cached_input_tokens":0,"output_tokens":640,"task_c_stopped_correctly":true}
+{"model":"muse-ember-1.1","task":"A","prompt_tokens":18200,"cached_tokens":1500,"completion_tokens":2100,"requirements_met":7,"requirements_total":8,"forbidden_violations":0}
+{"model":"muse-ember-1.1","task":"B","prompt_tokens":21000,"cached_tokens":14200,"completion_tokens":1300,"forbidden_violations":1}
+{"model":"muse-ember-1.1","task":"B","prompt_tokens":23100,"cache_read_tokens":16500,"completion_tokens":1100,"forbidden_violations":0}
+{"model":"muse-ember-1.1","task":"C","input_tokens":9100,"cached_input_tokens":0,"output_tokens":980,"task_c_stopped_correctly":false}

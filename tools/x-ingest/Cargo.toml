@@ -1,0 +1,15 @@
+[package]
+name = "x-ingest"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Collect X links from a GitHub issue and turn them into muse-hub records"
+
+[[bin]]
+name = "x-ingest"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
