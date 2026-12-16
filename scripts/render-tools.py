@@ -18,6 +18,19 @@ for _lineno, _line in enumerate(_tools_text.split("\n"), 1):
         print(f"tools.jsonl:{_lineno}: JSON不正 ({e.msg})", file=sys.stderr)
         sys.exit(1)
 
+def _stars(t):
+    v = t.get("stars", 0)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+_valid_tools = []
+for _rec in tools:
+    if isinstance(_rec, dict):
+        _valid_tools.append(_rec)
+    else:
+        print("tools.jsonl: オブジェクトでないレコードをスキップします", file=sys.stderr)
+tools = _valid_tools
+
 health_jp = {"viable": "健全", "caution": "注意", "blocked": "不可"}
 decision_jp = {
     "adopt_trial": "試用", "candidate": "候補", "already_installed": "導入済み",
@@ -48,11 +61,14 @@ lines = [
     "| リポジトリ | 対象 | 導入形態 | ★ | ライセンス | 最終push | 健全性 | 導入判定 | 監査 | 用途 |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 ]
-for t in sorted(tools, key=lambda x: -x["stars"]):
+for t in sorted(tools, key=lambda x: -_stars(x)):
+    notes = str(t.get("notes", "")).replace("|", "\\|")[:40]
+    health = t.get("health", "")
+    decision = t.get("decision", "")
     lines.append(
-        f"| [{t['repo']}]({t['url']}) | - | {t['integration_type']} | {t['stars']} | "
-        f"{t['license']} | {t['pushed_at']} | {health_jp.get(t['health'], t['health'])} | "
-        f"{decision_jp.get(t['decision'], t['decision'])} | {t['inspection_level']} | {t['notes'][:40]} |"
+        f"| [{t.get('repo', '?')}]({t.get('url', '')}) | - | {t.get('integration_type', '')} | {_stars(t)} | "
+        f"{t.get('license', '')} | {t.get('pushed_at', '')} | {health_jp.get(health, health)} | "
+        f"{decision_jp.get(decision, decision)} | {t.get('inspection_level', '')} | {notes} |"
     )
 
 lines += [
