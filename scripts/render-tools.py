@@ -18,6 +18,19 @@ for _lineno, _line in enumerate(_tools_text.split("\n"), 1):
         print(f"tools.jsonl:{_lineno}: JSON不正 ({e.msg})", file=sys.stderr)
         sys.exit(1)
 
+def _stars(t):
+    v = t.get("stars", 0)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+_valid_tools = []
+for _rec in tools:
+    if isinstance(_rec, dict):
+        _valid_tools.append(_rec)
+    else:
+        print("tools.jsonl: オブジェクトでないレコードをスキップします", file=sys.stderr)
+tools = _valid_tools
+
 health_jp = {"viable": "健全", "caution": "注意", "blocked": "不可"}
 decision_jp = {
     "adopt_trial": "試用", "candidate": "候補", "already_installed": "導入済み",
@@ -48,11 +61,14 @@ lines = [
     "| リポジトリ | 対象 | 導入形態 | ★ | ライセンス | 最終push | 健全性 | 導入判定 | 監査 | 用途 |",
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 ]
-for t in sorted(tools, key=lambda x: -x["stars"]):
+for t in sorted(tools, key=lambda x: -_stars(x)):
+    notes = str(t.get("notes", "")).replace("|", "\\|")[:40]
+    health = t.get("health", "")
+    decision = t.get("decision", "")
     lines.append(
-        f"| [{t['repo']}]({t['url']}) | - | {t['integration_type']} | {t['stars']} | "
-        f"{t['license']} | {t['pushed_at']} | {health_jp.get(t['health'], t['health'])} | "
-        f"{decision_jp.get(t['decision'], t['decision'])} | {t['inspection_level']} | {t['notes'][:40]} |"
+        f"| [{t.get('repo', '?')}]({t.get('url', '')}) | - | {t.get('integration_type', '')} | {_stars(t)} | "
+        f"{t.get('license', '')} | {t.get('pushed_at', '')} | {health_jp.get(health, health)} | "
+        f"{decision_jp.get(decision, decision)} | {t.get('inspection_level', '')} | {notes} |"
     )
 
 lines += [
@@ -79,5 +95,16 @@ lines += [
     "",
 ]
 
-(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
-print(f"生成: {len(tools)} 件")
+output = "\n".join(lines)
+dest = root / "x-knowledge/tool-candidates.md"
+if "--check" in sys.argv[1:]:
+    if not dest.exists():
+        print(f"{dest} がありません（tools.jsonl から再生成してください）", file=sys.stderr)
+        sys.exit(1)
+    if dest.read_text(encoding="utf-8") != output:
+        print(f"{dest} が tools.jsonl とずれています。再生成してください: python3 scripts/render-tools.py", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: {dest} は最新です（{len(tools)} 件）")
+else:
+    dest.write_text(output, encoding="utf-8")
+    print(f"生成: {len(tools)} 件")
