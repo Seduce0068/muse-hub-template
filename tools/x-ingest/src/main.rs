@@ -87,8 +87,12 @@ fn run() -> Result<Report, String> {
     }
 
     if !appended.is_empty() {
+        if let Some(parent) = records_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
         let mut f = fs::OpenOptions::new()
             .append(true)
+            .create(true)
             .open(&records_path)
             .map_err(|e| format!("open records: {e}"))?;
         for line in &appended {
@@ -125,11 +129,25 @@ fn load_known_ids(paths: &[&Path]) -> Result<HashSet<String>, String> {
 }
 
 /// `gh issue list` で x-inbox を探し、コメント本文から URL を拾う。
+fn repo_slug() -> String {
+    std::env::var("MUSE_HUB_REPO").unwrap_or_else(|_| REPO.to_string())
+}
+
 fn fetch_issue_urls() -> Result<Vec<String>, String> {
     let out = Command::new("gh")
         .args([
-            "issue", "list", "-R", REPO, "--search", ISSUE_TITLE,
-            "--state", "all", "--limit", "5", "--json", "number,title",
+            "issue",
+            "list",
+            "-R",
+            &repo_slug(),
+            "--search",
+            ISSUE_TITLE,
+            "--state",
+            "all",
+            "--limit",
+            "5",
+            "--json",
+            "number,title",
         ])
         .output()
         .map_err(|e| format!("gh issue list: {e}"))?;
@@ -145,7 +163,15 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
     };
 
     let out = Command::new("gh")
-        .args(["issue", "view", &number, "-R", REPO, "--json", "comments"])
+        .args([
+            "issue",
+            "view",
+            &number,
+            "-R",
+            &repo_slug(),
+            "--json",
+            "comments",
+        ])
         .output()
         .map_err(|e| format!("gh issue view: {e}"))?;
     if !out.status.success() {
@@ -291,14 +317,29 @@ fn json_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn record_line(tweet_id: &str, url: &str, text: &str) -> String {
     let truncated: String = text.chars().take(80).collect();
-    let summary = truncated
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
+    let summary = json_escape(&truncated);
+    let tweet_id = json_escape(tweet_id);
+    let url = json_escape(url);
     format!(
         r#"{{"tweet_id":"{tweet_id}","url":"{url}","published_at":null,"captured_at":"{}","kind":"pattern","target":["shared"],"signal_quality":"unverified","verification_stage":"post_fetched","action_status":"triage","summary":"{summary}","extracted_urls":[],"linked_tools":[],"duplicate_of":null}}"#,
         now_iso()
@@ -343,7 +384,11 @@ fn doctor() {
             println!(
                 "hub: {} ({})",
                 root.display(),
-                if records.exists() { "records あり" } else { "records なし" }
+                if records.exists() {
+                    "records あり"
+                } else {
+                    "records なし"
+                }
             );
         }
         Err(e) => {
@@ -357,6 +402,18 @@ fn doctor() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_line_escapes_control_characters() {
+        let line = record_line(
+            "123",
+            "https://x.com/a/status/123",
+            "a\u{7}b\u{1}c\td\"e\\f",
+        );
+        assert!(!line.chars().any(|c| (c as u32) < 0x20), "{line}");
+        assert!(line.contains("\\u0007"), "{line}");
+        assert!(line.contains("\\u0001"), "{line}");
+    }
 
     #[test]
     fn extracts_a_tweet_id() {
@@ -381,10 +438,14 @@ mod tests {
     #[test]
     fn extracts_x_urls_from_issue_json() {
         // gh issue view の実際の形。前置きがあっても拾えること。
-        let json = r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
+        let json =
+            r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
         let urls = extract_x_urls(json);
         assert_eq!(urls.len(), 1);
-        assert_eq!(urls[0], "https://x.com/kalipusitkk/status/2128768773981131181");
+        assert_eq!(
+            urls[0],
+            "https://x.com/kalipusitkk/status/2128768773981131181"
+        );
     }
 
     #[test]
@@ -427,7 +488,10 @@ mod tests {
         raw.push_str("tail");
         let line = record_line("123", "https://x.com/a/status/123", &raw);
         let expected = format!("{}\"", "a".repeat(79));
-        assert_eq!(json_field(&line, "summary").as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            json_field(&line, "summary").as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[test]
