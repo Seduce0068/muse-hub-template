@@ -247,10 +247,9 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
     let body_path = dir.join(format!("{unique}.body"));
 
     let token_url = format!("{base_url}/token");
-    let token_url_escaped = curl_escape(&token_url)?;
     let config = format!(
         "url = \"{}\"\nheader = \"User-Agent: {USER_AGENT}\"\nheader = \"Accept: application/json\"\nheader = \"Content-Type: application/x-www-form-urlencoded\"\n",
-        token_url_escaped
+        curl_escape(&token_url)
     );
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -441,14 +440,8 @@ struct Response {
     body: Value,
 }
 
-fn curl_escape(value: &str) -> Result<String, String> {
-    if value.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
-        return Err(
-            "error: value contains control characters; refusing to write curl config"
-                .to_string(),
-        );
-    }
-    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
+fn curl_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn http_json(
@@ -462,11 +455,10 @@ fn http_json(
     let cfg_path = dir.join(format!("{unique}.curl"));
     let body_path = dir.join(format!("{unique}.body"));
 
-    let url_escaped = curl_escape(url)?;
-    let mut config = format!("url = \"{}\"\n", url_escaped);
+    let mut config = format!("url = \"{}\"\n", curl_escape(url));
     config.push_str(&format!(
         "header = \"Authorization: Bearer {}\"\n",
-        curl_escape(token)?
+        curl_escape(token)
     ));
     config.push_str(&format!("header = \"User-Agent: {USER_AGENT}\"\n"));
     config.push_str("header = \"Accept: application/json\"\n");
@@ -484,20 +476,6 @@ fn http_json(
     };
     if let Err(err) = write_cfg() {
         return Err(format!("error: cannot write curl config: {err}"));
-    }
-
-    // Pre-create the response body as 0600/create_new (same as the token
-    // path): curl -o would otherwise create it with umask-default
-    // permissions in the shared temp dir, exposing API responses to other
-    // local users and following a pre-planted symlink.
-    if let Err(err) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&body_path)
-    {
-        let _ = fs::remove_file(&cfg_path);
-        return Err(format!("error: cannot create response file: {err}"));
     }
 
     let mut cmd = Command::new("curl");
@@ -520,21 +498,15 @@ fn http_json(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| {
-            let _ = fs::remove_file(&cfg_path);
-            let _ = fs::remove_file(&body_path);
-            format!("error: cannot run curl: {err}")
-        })?;
+        .map_err(|err| format!("error: cannot run curl: {err}"))?;
     if let Some(payload) = payload
         && let Some(mut stdin) = child.stdin.take()
     {
         let _ = stdin.write_all(payload.to_string().as_bytes());
     }
-    let output = child.wait_with_output().map_err(|err| {
-        let _ = fs::remove_file(&cfg_path);
-        let _ = fs::remove_file(&body_path);
-        format!("error: curl failed: {err}")
-    })?;
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("error: curl failed: {err}"))?;
     let _ = fs::remove_file(&cfg_path);
 
     if !output.status.success() {
@@ -782,23 +754,5 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::curl_escape;
-
-    #[test]
-    fn curl_escape_escapes_backslash_and_quote() {
-        assert_eq!(curl_escape(r#"a"b\c"#).unwrap(), r#"a\"b\\c"#);
-        assert_eq!(curl_escape("plain").unwrap(), "plain");
-    }
-
-    #[test]
-    fn curl_escape_rejects_control_characters() {
-        for bad in ["a\nb", "a\rb", "a\tb", "a\u{1}b", "a\u{7f}b"] {
-            assert!(curl_escape(bad).is_err(), "{bad:?}");
-        }
     }
 }

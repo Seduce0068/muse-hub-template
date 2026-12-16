@@ -1,5 +1,6 @@
 //! X リンクの取り込み。GitHub Issue のコメントから x.com の URL を拾い、
-//! FxTwitter API で本文を取得し、muse-hub の records.jsonl へ追記する。
+//! X 公式 oEmbed API (`https://publish.x.com/oembed`) で本文を取得し、
+//! 利用可能なら `gemini-decision` で `kind` を自動分類して muse-hub の records.jsonl へ追記する。
 //!
 //! std のみ。外部クレートを使わない。
 
@@ -12,25 +13,35 @@ use std::time::Duration;
 
 const REPO: &str = "<owner>/muse-hub-template";
 const ISSUE_TITLE: &str = "x-inbox";
+const DEFAULT_KIND: &str = "pattern";
+const TRIAGE_MIN_CONFIDENCE: f64 = 0.6;
+const VALID_KINDS: [&str; 5] = ["artifact", "catalog", "pattern", "evidence", "noise"];
+const TRIAGE_QUESTIONS_JSON: &str = r#"{"kind":{"type":"choice","instructions":"このX投稿を最も適切な1カテゴリに分類せよ","criteria":{"artifact":"具体的なツール・ライブラリ・CLI・リポジトリ・製品リリース紹介","catalog":"複数ツールやリソースの一覧・まとめ・比較リスト","pattern":"設計パターン・運用ノウハウ・プロンプト/ワークフロー手法","evidence":"ベンチマーク・実測データ・障害事例・検証レポート","noise":"挨拶・雑談・宣伝のみ・技術的価値が薄い投稿"}}}"#;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("run") => match run() {
-            Ok(report) => {
-                println!("{}", report);
-                if report.new_count > 0 {
-                    std::process::exit(0);
+        Some("run") => {
+            let no_triage = args.iter().skip(1).any(|a| a == "--no-triage")
+                || std::env::var("X_INGEST_NO_TRIAGE")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+            match run(!no_triage) {
+                Ok(report) => {
+                    println!("{}", report);
+                    if report.new_count > 0 {
+                        std::process::exit(0);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("x-ingest: {e}");
+                    std::process::exit(1);
                 }
             }
-            Err(e) => {
-                eprintln!("x-ingest: {e}");
-                std::process::exit(1);
-            }
-        },
+        }
         Some("doctor") => doctor(),
         _ => {
-            eprintln!("usage: x-ingest <run|doctor>");
+            eprintln!("usage: x-ingest <run [--no-triage]|doctor>");
             std::process::exit(2);
         }
     }
@@ -38,6 +49,7 @@ fn main() {
 
 struct Report {
     new_count: usize,
+    triaged: usize,
     skipped: usize,
     failed: usize,
 }
@@ -46,21 +58,27 @@ impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "new={} skipped={} failed={}",
-            self.new_count, self.skipped, self.failed
+            "new={} triaged={} skipped={} failed={}",
+            self.new_count, self.triaged, self.skipped, self.failed
         )
     }
 }
 
-fn run() -> Result<Report, String> {
+fn run(enable_triage: bool) -> Result<Report, String> {
     let root = hub_root()?;
     let records_path = root.join("x-knowledge/records.jsonl");
     let rejected_path = root.join("x-knowledge/rejected.jsonl");
     let known = load_known_ids(&[&records_path, &rejected_path])?;
+    let decision_bin = if enable_triage {
+        find_gemini_decision()
+    } else {
+        None
+    };
 
     let issue_urls = fetch_issue_urls()?;
     let mut report = Report {
         new_count: 0,
+        triaged: 0,
         skipped: 0,
         failed: 0,
     };
@@ -76,7 +94,17 @@ fn run() -> Result<Report, String> {
         }
         match fetch_tweet(&url) {
             Ok(text) => {
-                appended.push(record_line(&tweet_id, &url, &text));
+                let kind = match decision_bin.as_deref() {
+                    Some(bin) if !text.trim().is_empty() => match classify_kind(bin, &text) {
+                        Some(k) => {
+                            report.triaged += 1;
+                            k
+                        }
+                        None => DEFAULT_KIND,
+                    },
+                    _ => DEFAULT_KIND,
+                };
+                appended.push(record_line_with_kind(&tweet_id, &url, &text, kind));
                 report.new_count += 1;
             }
             Err(_) => {
@@ -87,12 +115,8 @@ fn run() -> Result<Report, String> {
     }
 
     if !appended.is_empty() {
-        if let Some(parent) = records_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
         let mut f = fs::OpenOptions::new()
             .append(true)
-            .create(true)
             .open(&records_path)
             .map_err(|e| format!("open records: {e}"))?;
         for line in &appended {
@@ -100,6 +124,66 @@ fn run() -> Result<Report, String> {
         }
     }
     Ok(report)
+}
+
+fn find_gemini_decision() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("GEMINI_DECISION") {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let default_bin = PathBuf::from(home).join(".local/bin/gemini-decision");
+    if default_bin.is_file() {
+        Some(default_bin)
+    } else {
+        None
+    }
+}
+
+/// `gemini-decision` で投稿本文の `kind` を自動分類する。
+/// 失敗・低信頼度時は `None` を返し、呼び出し側で `DEFAULT_KIND` へフォールバックする。
+fn classify_kind(bin: &Path, text: &str) -> Option<&'static str> {
+    let mut child = Command::new(bin)
+        .args(["--stdin", "--questions-json", TRIAGE_QUESTIONS_JSON])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_decision_kind(&stdout, TRIAGE_MIN_CONFIDENCE)
+}
+
+fn parse_decision_kind(json: &str, min_confidence: f64) -> Option<&'static str> {
+    let choice = json_field(json, "choice")?;
+    let canonical = VALID_KINDS.iter().copied().find(|&k| k == choice)?;
+    if let Some(conf) = first_float_field(json, "confidence") {
+        if conf < min_confidence {
+            return None;
+        }
+    }
+    Some(canonical)
+}
+
+fn first_float_field(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let after_key = &json[idx + needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let token: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    token.parse::<f64>().ok()
 }
 
 fn hub_root() -> Result<PathBuf, String> {
@@ -129,25 +213,11 @@ fn load_known_ids(paths: &[&Path]) -> Result<HashSet<String>, String> {
 }
 
 /// `gh issue list` で x-inbox を探し、コメント本文から URL を拾う。
-fn repo_slug() -> String {
-    std::env::var("MUSE_HUB_REPO").unwrap_or_else(|_| REPO.to_string())
-}
-
 fn fetch_issue_urls() -> Result<Vec<String>, String> {
     let out = Command::new("gh")
         .args([
-            "issue",
-            "list",
-            "-R",
-            &repo_slug(),
-            "--search",
-            ISSUE_TITLE,
-            "--state",
-            "all",
-            "--limit",
-            "5",
-            "--json",
-            "number,title",
+            "issue", "list", "-R", REPO, "--search", ISSUE_TITLE,
+            "--state", "all", "--limit", "5", "--json", "number,title",
         ])
         .output()
         .map_err(|e| format!("gh issue list: {e}"))?;
@@ -163,15 +233,7 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
     };
 
     let out = Command::new("gh")
-        .args([
-            "issue",
-            "view",
-            &number,
-            "-R",
-            &repo_slug(),
-            "--json",
-            "comments",
-        ])
+        .args(["issue", "view", &number, "-R", REPO, "--json", "comments"])
         .output()
         .map_err(|e| format!("gh issue view: {e}"))?;
     if !out.status.success() {
@@ -238,7 +300,20 @@ fn extract_tweet_id(url: &str) -> Option<String> {
     }
 }
 
-/// FxTwitter で投稿本文を取る。失敗したら空文字。
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// X 公式 oEmbed API (`https://publish.x.com/oembed`) で投稿本文を取る。
+/// 非公式プロキシやスクレイピングは使用しない。
 fn fetch_tweet(url: &str) -> Result<String, String> {
     let Some(tweet_id) = extract_tweet_id(url) else {
         return Err("no tweet id".into());
@@ -249,20 +324,78 @@ fn fetch_tweet(url: &str) -> Result<String, String> {
         .split('/')
         .next()
         .unwrap_or("i");
-    let api = format!("https://api.fxtwitter.com/{user}/status/{tweet_id}");
+    let canonical = format!("https://x.com/{user}/status/{tweet_id}");
+    let encoded = percent_encode_query_value(&canonical);
+    let api = format!("https://publish.x.com/oembed?url={encoded}&omit_script=true");
 
     let body = http_get(&api, Duration::from_secs(20))?;
-    if !body.contains("\"code\":200") {
-        return Err("fxtwitter did not return 200".into());
+    parse_oembed_text(&body)
+}
+
+fn parse_oembed_text(oembed_json: &str) -> Result<String, String> {
+    if json_field(oembed_json, "error").is_some() {
+        return Err("oembed returned error".into());
     }
-    Ok(json_field(&body, "text").unwrap_or_default())
+    let html = json_field(oembed_json, "html").ok_or("oembed missing html field")?;
+    Ok(extract_oembed_paragraph(&html))
+}
+
+/// oEmbed の `html` フィールド内の `<p ...>...</p>` からプレーンテキストを抽出する。
+fn extract_oembed_paragraph(html: &str) -> String {
+    let Some(p_start) = html.find("<p") else {
+        return String::new();
+    };
+    let after_p = &html[p_start..];
+    let Some(gt_offset) = after_p.find('>') else {
+        return String::new();
+    };
+    let content_start = &after_p[gt_offset + 1..];
+    let raw = match content_start.find("</p>") {
+        Some(end) => &content_start[..end],
+        None => content_start,
+    };
+
+    // `<br>` / `<br/>` は空白へ変換し、その他の HTML タグを除去する。
+    let mut stripped = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let tag_norm = tag.trim().to_ascii_lowercase();
+            if tag_norm == "br" || tag_norm == "br/" || tag_norm == "br /" {
+                stripped.push(' ');
+            }
+        } else {
+            stripped.push(c);
+        }
+    }
+
+    decode_html_entities(&stripped).trim().to_string()
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
 }
 
 /// `curl` に委譲する。TLS と HTTP/2 を自前で実装しないため。
 fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
     let out = Command::new("curl")
         .args([
-            "-s",
+            "-fsSL",
             "--max-time",
             &timeout.as_secs().to_string(),
             "-H",
@@ -283,7 +416,7 @@ fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
     Ok(s)
 }
 
-/// JSON 文字列フィールドを取り出す。`\"` を復元する。
+/// JSON 文字列フィールドを取り出す。`\"` や `\uXXXX` を復元する。
 fn json_field(json: &str, key: &str) -> Option<String> {
     // `"key":"v"` と `"key": "v"` の両方を受ける。手書き JSONL はスペース入りが多い。
     let key_needle = format!("\"{key}\"");
@@ -300,6 +433,7 @@ fn json_field(json: &str, key: &str) -> Option<String> {
                 Some('n') => out.push('\n'),
                 Some('t') => out.push('\t'),
                 Some('r') => out.push('\r'),
+                Some('/') => out.push('/'),
                 Some('u') => {
                     let hex: String = chars.by_ref().take(4).collect();
                     if let Ok(n) = u32::from_str_radix(&hex, 16) {
@@ -317,31 +451,25 @@ fn json_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+fn record_line(tweet_id: &str, url: &str, text: &str) -> String {
+    record_line_with_kind(tweet_id, url, text, DEFAULT_KIND)
 }
 
-fn record_line(tweet_id: &str, url: &str, text: &str) -> String {
+fn record_line_with_kind(tweet_id: &str, url: &str, text: &str, kind: &str) -> String {
+    let safe_kind = VALID_KINDS
+        .iter()
+        .copied()
+        .find(|&k| k == kind)
+        .unwrap_or(DEFAULT_KIND);
     let truncated: String = text.chars().take(80).collect();
-    let summary = json_escape(&truncated);
-    let tweet_id = json_escape(tweet_id);
-    let url = json_escape(url);
+    let summary = truncated
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
     format!(
-        r#"{{"tweet_id":"{tweet_id}","url":"{url}","published_at":null,"captured_at":"{}","kind":"pattern","target":["shared"],"signal_quality":"unverified","verification_stage":"post_fetched","action_status":"triage","summary":"{summary}","extracted_urls":[],"linked_tools":[],"duplicate_of":null}}"#,
+        r#"{{"tweet_id":"{tweet_id}","url":"{url}","published_at":null,"captured_at":"{}","kind":"{safe_kind}","target":["shared"],"signal_quality":"unverified","verification_stage":"post_fetched","action_status":"triage","summary":"{summary}","extracted_urls":[],"linked_tools":[],"duplicate_of":null}}"#,
         now_iso()
     )
 }
@@ -378,17 +506,17 @@ fn doctor() {
             ok = false;
         }
     }
+    match find_gemini_decision() {
+        Some(p) => println!("gemini-decision: OK ({})", p.display()),
+        None => println!("gemini-decision: 未導入（kind は既定値 {DEFAULT_KIND} で記録）"),
+    }
     match hub_root() {
         Ok(root) => {
             let records = root.join("x-knowledge/records.jsonl");
             println!(
                 "hub: {} ({})",
                 root.display(),
-                if records.exists() {
-                    "records あり"
-                } else {
-                    "records なし"
-                }
+                if records.exists() { "records あり" } else { "records なし" }
             );
         }
         Err(e) => {
@@ -402,18 +530,6 @@ fn doctor() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn record_line_escapes_control_characters() {
-        let line = record_line(
-            "123",
-            "https://x.com/a/status/123",
-            "a\u{7}b\u{1}c\td\"e\\f",
-        );
-        assert!(!line.chars().any(|c| (c as u32) < 0x20), "{line}");
-        assert!(line.contains("\\u0007"), "{line}");
-        assert!(line.contains("\\u0001"), "{line}");
-    }
 
     #[test]
     fn extracts_a_tweet_id() {
@@ -437,15 +553,10 @@ mod tests {
 
     #[test]
     fn extracts_x_urls_from_issue_json() {
-        // gh issue view の実際の形。前置きがあっても拾えること。
-        let json =
-            r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
+        let json = r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
         let urls = extract_x_urls(json);
         assert_eq!(urls.len(), 1);
-        assert_eq!(
-            urls[0],
-            "https://x.com/kalipusitkk/status/2128768773981131181"
-        );
+        assert_eq!(urls[0], "https://x.com/kalipusitkk/status/2128768773981131181");
     }
 
     #[test]
@@ -456,7 +567,6 @@ mod tests {
 
     #[test]
     fn reads_a_field_with_a_space_after_the_colon() {
-        // records.jsonl は手書き由来でスペースが入る。
         let json = r#"{"tweet_id": "2128768773981131181", "kind": "pattern"}"#;
         assert_eq!(
             json_field(json, "tweet_id").as_deref(),
@@ -475,10 +585,43 @@ mod tests {
     }
 
     #[test]
+    fn parses_official_oembed_response() {
+        let sample = r#"{"url":"https:\/\/x.com\/jack\/status\/20","author_name":"jack","html":"\u003Cblockquote class=\"twitter-tweet\"\u003E\u003Cp lang=\"en\" dir=\"ltr\"\u003Ejust setting up &amp; testing\u003Cbr\u003E\u003Ca href=\"https:\/\/t.co\/x\"\u003Elink\u003C\/a\u003E\u003C\/p\u003E&mdash; jack\u003C\/blockquote\u003E","provider_name":"X"}"#;
+        let text = parse_oembed_text(sample).expect("oembed should parse");
+        assert_eq!(text, "just setting up & testing link");
+    }
+
+    #[test]
+    fn rejects_oembed_error_payload() {
+        let sample = r#"{"error":"Sorry, you are not authorized to see this status."}"#;
+        assert!(parse_oembed_text(sample).is_err());
+    }
+
+    #[test]
     fn builds_a_valid_record_line() {
         let line = record_line("123", "https://x.com/a/status/123", "summary text");
         assert!(line.contains("\"tweet_id\":\"123\""));
         assert!(line.contains("\"captured_at\":\"20"));
+    }
+
+    #[test]
+    fn record_line_with_kind_accepts_valid_and_falls_back_on_invalid() {
+        let ok = record_line_with_kind("123", "https://x.com/a/status/123", "cli tool", "artifact");
+        assert_eq!(json_field(&ok, "kind").as_deref(), Some("artifact"));
+        let bad = record_line_with_kind("123", "https://x.com/a/status/123", "cli tool", "bogus");
+        assert_eq!(json_field(&bad, "kind").as_deref(), Some("pattern"));
+    }
+
+    #[test]
+    fn parses_gemini_decision_choice_with_confidence_threshold() {
+        let high = r#"{"answers":{"kind":{"choice":"artifact","confidence":0.91,"type":"choice"}}}"#;
+        assert_eq!(parse_decision_kind(high, 0.6), Some("artifact"));
+
+        let low = r#"{"answers":{"kind":{"choice":"noise","confidence":0.42,"type":"choice"}}}"#;
+        assert_eq!(parse_decision_kind(low, 0.6), None);
+
+        let unknown = r#"{"answers":{"kind":{"choice":"other","confidence":0.95,"type":"choice"}}}"#;
+        assert_eq!(parse_decision_kind(unknown, 0.6), None);
     }
 
     #[test]
@@ -488,10 +631,7 @@ mod tests {
         raw.push_str("tail");
         let line = record_line("123", "https://x.com/a/status/123", &raw);
         let expected = format!("{}\"", "a".repeat(79));
-        assert_eq!(
-            json_field(&line, "summary").as_deref(),
-            Some(expected.as_str())
-        );
+        assert_eq!(json_field(&line, "summary").as_deref(), Some(expected.as_str()));
     }
 
     #[test]

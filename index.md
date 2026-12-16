@@ -11,11 +11,19 @@ Muse に読ませるためのキュレーション用リポジトリ。DSH が�
 | パス | 内容 | 生成方法 |
 | --- | --- | --- |
 | `context.md` | 判断の前提 | 手書き |
-| `x-knowledge/records.jsonl` | 収集した X リンク 77 件（機械可読） | agy の分類 + 変換 |
-| `x-knowledge/rejected.jsonl` | 除外した 19 件 | 同上 |
-| `x-knowledge/tools.jsonl` | GitHub 7 件の一次情報（**正本**） | `gh api` |
+| `x-knowledge/records.jsonl` | 収集した X リンク 70 件（機械可読） | agy の分類 + 変換 |
+| `x-knowledge/rejected.jsonl` | 除外した 31 件 | 同上 |
+| `x-knowledge/tools.jsonl` | GitHub 33 件の一次情報（**正本**） | `gh api` |
 | `x-knowledge/tool-candidates.md` | ツール候補の表 | `tools.jsonl` から自動生成 |
 | `scripts/render-tools.py` | 上の生成スクリプト | — |
+| `scripts/pc-cli.rs` / `scripts/remote-mcp.rs` | Rust 実装の CLI / MCP クライアント | — |
+| `scripts/pc-cli`（Python） | VM 等 cargo が無い環境向け参照実装 | — |
+| `scripts/pc-cli-bootstrap` | ブートストラップ | — |
+| `scripts/validate.py` | 整合性検証（records/tools/index） | — |
+| `scripts/eval_aggregator.rs` | 評価集計 | — |
+| `skills/last30days/` | 外部スキル（手順書のみ。同梱物不足のため参照用） | 上流から取得 |
+| `tools/x-ingest/` | X 投稿の取り込みツール | — |
+| `.github/workflows/` | secret-scan / pr-harness-guard / validate | — |
 
 ## 分類の軸
 
@@ -33,11 +41,11 @@ Muse に読ませるためのキュレーション用リポジトリ。DSH が�
 
 | kind | 件数 |
 | --- | --- |
-| `pattern`（設計論） | 47 |
-| `evidence`（実践報告） | 14 |
-| `artifact`（単体ツール） | 9 |
-| `catalog`（まとめ記事） | 7 |
-| **除外**（`rejected.jsonl`） | 19 |
+| `pattern`（設計論） | 33 |
+| `evidence`（実践報告） | 11 |
+| `artifact`（単体ツール） | 12 |
+| `catalog`（まとめ記事） | 14 |
+| **除外**（`rejected.jsonl`） | 31 |
 
 ## 読み方
 
