@@ -247,9 +247,10 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
     let body_path = dir.join(format!("{unique}.body"));
 
     let token_url = format!("{base_url}/token");
+    let token_url_escaped = curl_escape(&token_url)?;
     let config = format!(
         "url = \"{}\"\nheader = \"User-Agent: {USER_AGENT}\"\nheader = \"Accept: application/json\"\nheader = \"Content-Type: application/x-www-form-urlencoded\"\n",
-        curl_escape(&token_url)
+        token_url_escaped
     );
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -440,8 +441,14 @@ struct Response {
     body: Value,
 }
 
-fn curl_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+fn curl_escape(value: &str) -> Result<String, String> {
+    if value.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        return Err(
+            "error: value contains control characters; refusing to write curl config"
+                .to_string(),
+        );
+    }
+    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn http_json(
@@ -455,10 +462,11 @@ fn http_json(
     let cfg_path = dir.join(format!("{unique}.curl"));
     let body_path = dir.join(format!("{unique}.body"));
 
-    let mut config = format!("url = \"{}\"\n", curl_escape(url));
+    let url_escaped = curl_escape(url)?;
+    let mut config = format!("url = \"{}\"\n", url_escaped);
     config.push_str(&format!(
         "header = \"Authorization: Bearer {}\"\n",
-        curl_escape(token)
+        curl_escape(token)?
     ));
     config.push_str(&format!("header = \"User-Agent: {USER_AGENT}\"\n"));
     config.push_str("header = \"Accept: application/json\"\n");
@@ -774,5 +782,23 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::curl_escape;
+
+    #[test]
+    fn curl_escape_escapes_backslash_and_quote() {
+        assert_eq!(curl_escape(r#"a"b\c"#).unwrap(), r#"a\"b\\c"#);
+        assert_eq!(curl_escape("plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn curl_escape_rejects_control_characters() {
+        for bad in ["a\nb", "a\rb", "a\tb", "a\u{1}b", "a\u{7f}b"] {
+            assert!(curl_escape(bad).is_err(), "{bad:?}");
+        }
     }
 }
