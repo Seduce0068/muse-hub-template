@@ -95,5 +95,16 @@ lines += [
     "",
 ]
 
-(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
-print(f"生成: {len(tools)} 件")
+output = "\n".join(lines)
+dest = root / "x-knowledge/tool-candidates.md"
+if "--check" in sys.argv[1:]:
+    if not dest.exists():
+        print(f"{dest} がありません（tools.jsonl から再生成してください）", file=sys.stderr)
+        sys.exit(1)
+    if dest.read_text(encoding="utf-8") != output:
+        print(f"{dest} が tools.jsonl とずれています。再生成してください: python3 scripts/render-tools.py", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: {dest} は最新です（{len(tools)} 件）")
+else:
+    dest.write_text(output, encoding="utf-8")
+    print(f"生成: {len(tools)} 件")
