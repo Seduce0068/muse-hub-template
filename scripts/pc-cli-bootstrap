@@ -24,7 +24,7 @@ export PATH="$CARGO_HOME/bin:$PATH"
 mkdir -p "$CARGO_HOME/bin" "$HOME/.config/cloudflare"
 
 fetch_script() { # $1 = repo file path, $2 = destination
-  gh api "repos/<owner>/muse-hub-template/contents/$1" --jq .content | base64 -d > "$2"
+  gh api "repos/Seduce0068/muse-hub-template/contents/$1" --jq .content | base64 -d > "$2"
 }
 
 # 1. Rust toolchain via rustup (minimal profile) when cargo is missing.
