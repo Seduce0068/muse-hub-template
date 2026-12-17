@@ -1,0 +1,20 @@
+# secrets / local-only
+.env
+.env.*
+*.env
+secrets/
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*token*
+*credential*
+*secret*
+*.log
+
+# Python / Rust / OS
+__pycache__/
+*.py[cod]
+**/target/
+.DS_Store
