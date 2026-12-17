@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -140,20 +139,6 @@ fn post_rpc(
     let body_path = unique_temp("remote-mcp-body");
     let _hdr_guard = TempGuard(hdr_path.clone());
     let _body_guard = TempGuard(body_path.clone());
-
-    // Pre-create both files as 0600/create_new (same pattern as pc-cli.rs):
-    // curl -D/-o would otherwise create them with umask defaults (e.g. 0644)
-    // in the shared temp dir, exposing session headers and response bodies
-    // to other local users, and a pre-planted symlink at the predictable
-    // path would redirect the write.
-    for path in [&hdr_path, &body_path] {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|err| format!("error: cannot create temp file {}: {err}", path.display()))?;
-    }
 
     let mut cmd = Command::new("curl");
     cmd.args([
