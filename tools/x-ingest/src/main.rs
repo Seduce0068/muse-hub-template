@@ -68,7 +68,7 @@ fn run(enable_triage: bool) -> Result<Report, String> {
     let root = hub_root()?;
     let records_path = root.join("x-knowledge/records.jsonl");
     let rejected_path = root.join("x-knowledge/rejected.jsonl");
-    let known = load_known_ids(&[&records_path, &rejected_path])?;
+    let mut known = load_known_ids(&[&records_path, &rejected_path])?;
     let decision_bin = if enable_triage {
         find_gemini_decision()
     } else {
@@ -88,7 +88,7 @@ fn run(enable_triage: bool) -> Result<Report, String> {
         let Some(tweet_id) = extract_tweet_id(&url) else {
             continue;
         };
-        if known.contains(&tweet_id) {
+        if !known.insert(tweet_id.clone()) {
             report.skipped += 1;
             continue;
         }
