@@ -1,5 +1,7 @@
 # last30days（外部から取得したスキル）
 
+> **注意**: このディレクトリには `SKILL.md` とこの README のみを同梱しています。SKILL.md が要求する `references/` と `scripts/`（エンジン）は含まれていないため、Muse への導入手順としては使えません。参照用として扱ってください。
+
 **出典**: [mvanhorn/last30days-skill](https://github.com/mvanhorn/last30days-skill)（MIT）
 **取得日**: 2026-12-06
 **版**: v4.9.0

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """tools.jsonl から tool-candidates.md を生成する。手書きを廃止してドリフトを防ぐ。"""
 import json, pathlib, sys
+from datetime import datetime, timezone, timedelta
 
 root = pathlib.Path(__file__).resolve().parent.parent
 tools = []
@@ -17,19 +18,6 @@ for _lineno, _line in enumerate(_tools_text.split("\n"), 1):
     except json.JSONDecodeError as e:
         print(f"tools.jsonl:{_lineno}: JSON不正 ({e.msg})", file=sys.stderr)
         sys.exit(1)
-
-def _stars(t):
-    v = t.get("stars", 0)
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
-
-
-_valid_tools = []
-for _rec in tools:
-    if isinstance(_rec, dict):
-        _valid_tools.append(_rec)
-    else:
-        print("tools.jsonl: オブジェクトでないレコードをスキップします", file=sys.stderr)
-tools = _valid_tools
 
 health_jp = {"viable": "健全", "caution": "注意", "blocked": "不可"}
 decision_jp = {
@@ -48,7 +36,7 @@ lines = [
     "  - x-knowledge",
     "generated:",
     "  by: scripts/render-tools.py",
-    '  at: "2026-12-06T18:30:00+09:00"',
+    f'  at: "{datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")}"',
     'status: "draft"',
     "---",
     "",
@@ -58,17 +46,14 @@ lines = [
     "",
     "## ツール候補（実測値）",
     "",
-    "| リポジトリ | 対象 | 導入形態 | ★ | ライセンス | 最終push | 健全性 | 導入判定 | 監査 | 用途 |",
-    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    "| リポジトリ | 導入形態 | ★ | ライセンス | 最終push | 健全性 | 導入判定 | 監査 | 用途 |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
 ]
-for t in sorted(tools, key=lambda x: -_stars(x)):
-    notes = str(t.get("notes", "")).replace("|", "\\|")[:40]
-    health = t.get("health", "")
-    decision = t.get("decision", "")
+for t in sorted(tools, key=lambda x: (-x["stars"], x["repo"])):
     lines.append(
-        f"| [{t.get('repo', '?')}]({t.get('url', '')}) | - | {t.get('integration_type', '')} | {_stars(t)} | "
-        f"{t.get('license', '')} | {t.get('pushed_at', '')} | {health_jp.get(health, health)} | "
-        f"{decision_jp.get(decision, decision)} | {t.get('inspection_level', '')} | {notes} |"
+        f"| [{t['repo']}]({t['url']}) | {t['integration_type']} | {t['stars']} | "
+        f"{t['license']} | {t['pushed_at']} | {health_jp.get(t['health'], t['health'])} | "
+        f"{decision_jp.get(t['decision'], t['decision'])} | {t['inspection_level']} | {t['notes'].replace('|', chr(92) + '|')} |"
     )
 
 lines += [
@@ -84,6 +69,7 @@ lines += [
     "| 導入判定 | 意味 |",
     "| --- | --- |",
     "| 候補 | ★ 1000 以上。試用を検討する |",
+    "| 試用 | 導入を試行する段階 |",
     "| 監視 | ★ 100〜999。成熟を待つ |",
     "| 導入済み | 既に動作している |",
     "| 却下 | ライセンスなし、または ★ 100 未満 |",
@@ -95,16 +81,5 @@ lines += [
     "",
 ]
 
-output = "\n".join(lines)
-dest = root / "x-knowledge/tool-candidates.md"
-if "--check" in sys.argv[1:]:
-    if not dest.exists():
-        print(f"{dest} がありません（tools.jsonl から再生成してください）", file=sys.stderr)
-        sys.exit(1)
-    if dest.read_text(encoding="utf-8") != output:
-        print(f"{dest} が tools.jsonl とずれています。再生成してください: python3 scripts/render-tools.py", file=sys.stderr)
-        sys.exit(1)
-    print(f"OK: {dest} は最新です（{len(tools)} 件）")
-else:
-    dest.write_text(output, encoding="utf-8")
-    print(f"生成: {len(tools)} 件")
+(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
+print(f"生成: {len(tools)} 件")

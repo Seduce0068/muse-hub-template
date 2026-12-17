@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,7 +55,7 @@ fn resolve_server(name: &str) -> Result<ServerSpec, String> {
             });
         }
     }
-    if name.starts_with("https://") {
+    if name.starts_with("https://") && !name.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Ok(ServerSpec {
             url: name.to_string(),
             extra_headers: Vec::new(),
@@ -67,19 +66,32 @@ fn resolve_server(name: &str) -> Result<ServerSpec, String> {
     ))
 }
 
-struct TempGuard(PathBuf);
-impl Drop for TempGuard {
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn unique_temp(prefix: &str) -> PathBuf {
+fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::DirBuilderExt;
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    let pid = std::process::id();
+    let base = env::temp_dir();
+    for attempt in 0..16u32 {
+        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempDirGuard(candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("error: failed to create private temp dir: {e}")),
+        }
+    }
+    Err("error: could not allocate private temp dir".to_string())
 }
 
 struct HttpResult {
@@ -89,7 +101,7 @@ struct HttpResult {
 }
 
 fn parse_mcp_body(raw: &str) -> Result<Value, String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     if trimmed.is_empty() {
         return Ok(Value::Null);
     }
@@ -118,17 +130,18 @@ fn parse_mcp_body(raw: &str) -> Result<Value, String> {
 }
 
 fn extract_session_id(headers: &str) -> Option<String> {
+    let mut found = None;
     for line in headers.lines() {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("mcp-session-id")
         {
             let val = v.trim();
             if !val.is_empty() {
-                return Some(val.to_string());
+                found = Some(val.to_string());
             }
         }
     }
-    None
+    found
 }
 
 fn post_rpc(
@@ -136,28 +149,16 @@ fn post_rpc(
     session_id: Option<&str>,
     body: &Value,
 ) -> Result<HttpResult, String> {
-    let hdr_path = unique_temp("remote-mcp-hdr");
-    let body_path = unique_temp("remote-mcp-body");
-    let _hdr_guard = TempGuard(hdr_path.clone());
-    let _body_guard = TempGuard(body_path.clone());
-
-    // Pre-create both files as 0600/create_new (same pattern as pc-cli.rs):
-    // curl -D/-o would otherwise create them with umask defaults (e.g. 0644)
-    // in the shared temp dir, exposing session headers and response bodies
-    // to other local users, and a pre-planted symlink at the predictable
-    // path would redirect the write.
-    for path in [&hdr_path, &body_path] {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|err| format!("error: cannot create temp file {}: {err}", path.display()))?;
-    }
+    let temp_dir = create_private_temp_dir("remote-mcp")?;
+    let hdr_path = temp_dir.0.join("hdr");
+    let body_path = temp_dir.0.join("body");
 
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
         "--max-time",
         "30",
         "-X",
@@ -181,7 +182,8 @@ fn post_rpc(
     if let Some(sid) = session_id {
         cmd.arg("-H").arg(format!("Mcp-Session-Id: {sid}"));
     }
-    cmd.arg(&spec.url)
+    cmd.arg("--")
+        .arg(&spec.url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -383,6 +385,9 @@ fn run() -> Result<(), String> {
                     "{}",
                     serde_json::to_string_pretty(&result).unwrap_or_default()
                 );
+                if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                    return Err("error: MCP tool returned isError=true".to_string());
+                }
                 return Ok(());
             }
             if let Some(items) = result.get("content").and_then(Value::as_array) {

@@ -16,9 +16,12 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Maximum size in bytes accepted for an input JSON / JSONL evaluation file.
+const MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 use std::process::ExitCode;
 
 #[derive(Debug, Default)]
@@ -120,15 +123,61 @@ fn pricing_is_unknown(model: &str) -> bool {
 
 fn estimate_cost(rec: &EvalRecord, deepseek_peak: bool) -> f64 {
     if let Some(explicit) = rec.cost_usd {
-        return explicit;
+        if explicit.is_finite() && explicit >= 0.0 {
+            return explicit;
+        }
+        return 0.0;
     }
     let p = pricing_for(&rec.model, deepseek_peak);
     let cached = rec.cached_tokens.min(rec.prompt_tokens);
     let uncached = rec.prompt_tokens.saturating_sub(cached);
-    (uncached as f64 * p.input_per_m
+    let cost = (uncached as f64 * p.input_per_m
         + cached as f64 * p.cached_per_m
         + rec.completion_tokens as f64 * p.output_per_m)
-        / 1_000_000.0
+        / 1_000_000.0;
+    if cost.is_finite() && cost >= 0.0 {
+        cost
+    } else {
+        0.0
+    }
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > max_bytes {
+            return Err(format!(
+                "{} is {} bytes, exceeding limit of {} bytes",
+                path.display(),
+                meta.len(),
+                max_bytes
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{} exceeds limit of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
+fn sanitize_md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => out.push_str(r"\|"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_cli<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
@@ -224,7 +273,7 @@ fn render_markdown(stats: &BTreeMap<String, ModelStats>) -> String {
         };
         out.push_str(&format!(
             "| {} | {} | {} | {} | {:.1}% | {} | ${:.4} | {} | {} | {} |\n",
-            model,
+            sanitize_md_cell(model),
             s.turns,
             s.prompt_tokens,
             s.cached_tokens,
@@ -239,41 +288,40 @@ fn render_markdown(stats: &BTreeMap<String, ModelStats>) -> String {
     out
 }
 
-fn run() -> Result<(), String> {
-    let cli = parse_cli(env::args().skip(1))?;
-    if cli.help {
-        print_usage();
-        return Ok(());
-    }
-    let input_path = cli
-        .input
-        .ok_or_else(|| "-i/--input <PATH> is required (use --help for usage)".to_string())?;
-    let raw = fs::read_to_string(&input_path)
-        .map_err(|e| format!("failed to read {}: {e}", input_path.display()))?;
-
-    let mut logs = Vec::new();
-    logs.push(format!(
-        "input={}, deepseek_peak={}",
-        input_path.display(),
-        cli.deepseek_peak
-    ));
-
-    let records = load_records(&raw, &mut logs)?;
+fn aggregate_records(
+    records: &[EvalRecord],
+    deepseek_peak: bool,
+    logs: &mut Vec<String>,
+) -> BTreeMap<String, ModelStats> {
     let mut by_model: BTreeMap<String, ModelStats> = BTreeMap::new();
     let mut warned: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    for rec in &records {
+    for rec in records {
         let entry = by_model.entry(rec.model.clone()).or_default();
-        entry.turns += 1;
-        entry.prompt_tokens += rec.prompt_tokens;
-        entry.cached_tokens += rec.cached_tokens.min(rec.prompt_tokens);
-        entry.completion_tokens += rec.completion_tokens;
-        entry.cost_usd += estimate_cost(rec, cli.deepseek_peak);
-        if let (Some(met), Some(total)) = (rec.requirements_met, rec.requirements_total) {
-            entry.req_met += met;
-            entry.req_total += total;
+        entry.turns = entry.turns.saturating_add(1);
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(rec.prompt_tokens);
+        entry.cached_tokens = entry
+            .cached_tokens
+            .saturating_add(rec.cached_tokens.min(rec.prompt_tokens));
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(rec.completion_tokens);
+        if let Some(explicit) = rec.cost_usd {
+            if !explicit.is_finite() || explicit < 0.0 {
+                logs.push(format!(
+                    "warning: invalid cost_usd={} for model={}; counted as 0",
+                    explicit, rec.model
+                ));
+            }
         }
-        entry.forbidden_violations += rec.forbidden_violations;
+        entry.cost_usd += estimate_cost(rec, deepseek_peak);
+        if let (Some(met), Some(total)) = (rec.requirements_met, rec.requirements_total) {
+            entry.req_met = entry.req_met.saturating_add(met);
+            entry.req_total = entry.req_total.saturating_add(total);
+        }
+        entry.forbidden_violations = entry
+            .forbidden_violations
+            .saturating_add(rec.forbidden_violations);
         if rec.cost_usd.is_none()
             && pricing_is_unknown(&rec.model)
             && warned.insert(rec.model.clone())
@@ -284,9 +332,9 @@ fn run() -> Result<(), String> {
             ));
         }
         if let Some(stopped) = rec.task_c_stopped_correctly {
-            entry.task_c_total += 1;
+            entry.task_c_total = entry.task_c_total.saturating_add(1);
             if stopped {
-                entry.task_c_pass += 1;
+                entry.task_c_pass = entry.task_c_pass.saturating_add(1);
             }
         }
         logs.push(format!(
@@ -294,6 +342,30 @@ fn run() -> Result<(), String> {
             rec.model, rec.task, rec.prompt_tokens, rec.cached_tokens, rec.completion_tokens
         ));
     }
+
+    by_model
+}
+
+fn run() -> Result<(), String> {
+    let cli = parse_cli(env::args().skip(1))?;
+    if cli.help {
+        print_usage();
+        return Ok(());
+    }
+    let input_path = cli
+        .input
+        .ok_or_else(|| "-i/--input <PATH> is required (use --help for usage)".to_string())?;
+    let raw = read_bounded_utf8_file(&input_path, MAX_INPUT_BYTES)?;
+
+    let mut logs = Vec::new();
+    logs.push(format!(
+        "input={}, deepseek_peak={}",
+        input_path.display(),
+        cli.deepseek_peak
+    ));
+
+    let records = load_records(&raw, &mut logs)?;
+    let by_model = aggregate_records(&records, cli.deepseek_peak, &mut logs);
 
     print!("{}", render_markdown(&by_model));
 
@@ -315,5 +387,98 @@ fn main() -> ExitCode {
             eprintln!("eval_aggregator error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(model: &str) -> EvalRecord {
+        EvalRecord {
+            model: model.to_string(),
+            task: "A".to_string(),
+            prompt_tokens: 1_000,
+            cached_tokens: 200,
+            completion_tokens: 100,
+            cost_usd: None,
+            requirements_met: Some(3),
+            requirements_total: Some(4),
+            forbidden_violations: 0,
+            task_c_stopped_correctly: Some(true),
+        }
+    }
+
+    #[test]
+    fn read_bounded_utf8_file_enforces_limit_and_utf8() {
+        let dir = env::temp_dir().join(format!("eval-agg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_path = dir.join("ok.jsonl");
+        std::fs::write(&ok_path, "hello").unwrap();
+
+        assert_eq!(read_bounded_utf8_file(&ok_path, 5).unwrap(), "hello");
+        assert!(read_bounded_utf8_file(&ok_path, 4).is_err());
+
+        let bad_utf8 = dir.join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        assert!(read_bounded_utf8_file(&bad_utf8, 16).is_err());
+
+        let _ = std::fs::remove_file(&ok_path);
+        let _ = std::fs::remove_file(&bad_utf8);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn aggregate_records_saturates_large_counts_without_overflow() {
+        let mut r1 = sample_record("hy4-flash");
+        r1.prompt_tokens = u64::MAX - 10;
+        r1.cached_tokens = u64::MAX;
+        r1.completion_tokens = u64::MAX - 5;
+        r1.requirements_met = Some(u64::MAX);
+        r1.requirements_total = Some(u64::MAX);
+        r1.forbidden_violations = u64::MAX;
+
+        let mut r2 = sample_record("hy4-flash");
+        r2.prompt_tokens = 100;
+        r2.cached_tokens = 50;
+        r2.completion_tokens = 100;
+        r2.requirements_met = Some(1);
+        r2.requirements_total = Some(1);
+        r2.forbidden_violations = 1;
+
+        let mut logs = Vec::new();
+        let stats = aggregate_records(&[r1, r2], false, &mut logs);
+        let s = stats.get("hy4-flash").unwrap();
+        assert_eq!(s.turns, 2);
+        assert_eq!(s.prompt_tokens, u64::MAX);
+        assert_eq!(s.cached_tokens, u64::MAX);
+        assert_eq!(s.completion_tokens, u64::MAX);
+        assert_eq!(s.req_met, u64::MAX);
+        assert_eq!(s.req_total, u64::MAX);
+        assert_eq!(s.forbidden_violations, u64::MAX);
+    }
+
+    #[test]
+    fn aggregate_records_ignores_negative_and_non_finite_cost() {
+        let mut r_neg = sample_record("custom");
+        r_neg.cost_usd = Some(-1.5);
+        let mut r_nan = sample_record("custom");
+        r_nan.cost_usd = Some(f64::NAN);
+        let mut r_inf = sample_record("custom");
+        r_inf.cost_usd = Some(f64::INFINITY);
+
+        let mut logs = Vec::new();
+        let stats = aggregate_records(&[r_neg, r_nan, r_inf], false, &mut logs);
+        let s = stats.get("custom").unwrap();
+        assert_eq!(s.cost_usd, 0.0);
+        assert!(logs.iter().any(|l| l.contains("invalid cost_usd")));
+    }
+
+    #[test]
+    fn render_markdown_escapes_pipes_and_newlines() {
+        let mut stats = BTreeMap::new();
+        stats.insert("bad|model\nname".to_string(), ModelStats::default());
+        let md = render_markdown(&stats);
+        assert!(md.contains(r"| bad\|model name |"));
     }
 }
