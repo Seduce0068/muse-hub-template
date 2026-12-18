@@ -24,13 +24,21 @@ export PATH="$CARGO_HOME/bin:$PATH"
 mkdir -p "$CARGO_HOME/bin" "$HOME/.config/cloudflare"
 
 fetch_script() { # $1 = repo file path, $2 = destination
-  gh api "repos/<owner>/muse-hub-template/contents/$1" --jq .content | base64 -d > "$2"
+  local tmp
+  tmp="$(mktemp "${2}.tmp.XXXXXX")"
+  if ! gh api "repos/<owner>/muse-hub-template/contents/$1" --jq .content | base64 -d > "$tmp" || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    echo "pc-cli-bootstrap: failed to fetch $1" >&2
+    return 1
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$2"
 }
 
 # 1. Rust toolchain via rustup (minimal profile) when cargo is missing.
 if ! command -v cargo >/dev/null 2>&1; then
   echo "pc-cli-bootstrap: installing Rust toolchain (rustup minimal)..." >&2
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+  curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --no-modify-path
   [ -f "$CARGO_HOME/env" ] && . "$CARGO_HOME/env"
 fi

@@ -20,12 +20,37 @@ from typing import Any
 DEFAULT_BASE_URL = "https://pc-gw.example.invalid"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "cloudflare" / "pc-bridge-cli.env"
 USER_AGENT = "pc-cli/1.0"
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def validate_base_url(raw_url: str) -> str:
+    url = raw_url.strip().rstrip("/")
+    if not url or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        print("error: invalid PC_CLI_URL (empty or contains control/whitespace characters)", file=sys.stderr)
+        sys.exit(2)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return url
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}:
+        return url
+    print(
+        "error: PC_CLI_URL must use https:// (or http://localhost / http://127.0.0.1 for local testing)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+def _validate_token(token: str, source: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        print(f"error: CLI token from {source} contains control characters", file=sys.stderr)
+        sys.exit(2)
+    return token
 
 
 def resolve_token() -> str:
     env_tok = os.environ.get("PC_CLI_TOKEN", "").strip()
     if env_tok:
-        return env_tok
+        return _validate_token(env_tok, "PC_CLI_TOKEN")
     if DEFAULT_ENV_FILE.is_file():
         try:
             for line in DEFAULT_ENV_FILE.read_text(encoding="utf-8").splitlines():
@@ -35,7 +60,7 @@ def resolve_token() -> str:
                 if line.startswith("CLI_TOKEN="):
                     val = line.split("=", 1)[1].strip().strip("'\"")
                     if val:
-                        return val
+                        return _validate_token(val, str(DEFAULT_ENV_FILE))
         except OSError as exc:
             print(f"error: failed reading {DEFAULT_ENV_FILE}: {exc}", file=sys.stderr)
             sys.exit(2)
@@ -44,6 +69,14 @@ def resolve_token() -> str:
         file=sys.stderr,
     )
     sys.exit(2)
+
+
+def _read_bounded(resp: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        print(f"error: response exceeded {limit} byte limit", file=sys.stderr)
+        sys.exit(1)
+    return data
 
 
 def http_json(
@@ -64,10 +97,10 @@ def http_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_bounded(resp).decode("utf-8", errors="replace")
             return resp.status, json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw = _read_bounded(exc).decode("utf-8", errors="replace")
         try:
             body = json.loads(raw)
         except Exception:
@@ -140,7 +173,7 @@ def main() -> int:
 
     args = build_parser().parse_args(filtered_argv)
     as_json = as_json or bool(getattr(args, "json", False))
-    base_url = os.environ.get("PC_CLI_URL", DEFAULT_BASE_URL).rstrip("/")
+    base_url = validate_base_url(os.environ.get("PC_CLI_URL", DEFAULT_BASE_URL))
     token = resolve_token()
 
     if args.cmd == "tools":
