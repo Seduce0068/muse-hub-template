@@ -17,14 +17,17 @@
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
 const PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 struct ServerSpec {
     url: String,
@@ -55,30 +58,73 @@ fn resolve_server(name: &str) -> Result<ServerSpec, String> {
             });
         }
     }
-    if name.starts_with("https://") {
-        return Ok(ServerSpec {
-            url: name.to_string(),
-            extra_headers: Vec::new(),
-        });
+    if let Some(rest) = name.strip_prefix("https://")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !authority.is_empty() && !authority.contains('@') {
+            return Ok(ServerSpec {
+                url: name.to_string(),
+                extra_headers: Vec::new(),
+            });
+        }
     }
     Err(format!(
         "error: unknown server `{name}` (use tavily, context7, deepwiki, exa, or an https:// URL)"
     ))
 }
 
-struct TempGuard(PathBuf);
-impl Drop for TempGuard {
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn unique_temp(prefix: &str) -> PathBuf {
+fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    let pid = std::process::id();
+    let base = env::temp_dir();
+    for attempt in 0..16u32 {
+        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempDirGuard(candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("error: failed to create private temp dir: {e}")),
+        }
+    }
+    Err("error: could not allocate private temp dir".to_string())
+}
+
+fn curl_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!("error: {label} contains invalid control characters"));
+    }
+    Ok(())
+}
+
+fn read_bounded_string(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(format!("error: cannot read {label}: {e}")),
+    };
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("error: cannot read {label}: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("error: {label} exceeded {max_bytes} byte limit"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 struct HttpResult {
@@ -88,7 +134,7 @@ struct HttpResult {
 }
 
 fn parse_mcp_body(raw: &str) -> Result<Value, String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     if trimmed.is_empty() {
         return Ok(Value::Null);
     }
@@ -117,17 +163,18 @@ fn parse_mcp_body(raw: &str) -> Result<Value, String> {
 }
 
 fn extract_session_id(headers: &str) -> Option<String> {
+    let mut found = None;
     for line in headers.lines() {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("mcp-session-id")
         {
             let val = v.trim();
-            if !val.is_empty() {
-                return Some(val.to_string());
+            if !val.is_empty() && !val.chars().any(|c| c.is_control()) {
+                found = Some(val.to_string());
             }
         }
     }
-    None
+    found
 }
 
 fn post_rpc(
@@ -135,41 +182,62 @@ fn post_rpc(
     session_id: Option<&str>,
     body: &Value,
 ) -> Result<HttpResult, String> {
-    let hdr_path = unique_temp("remote-mcp-hdr");
-    let body_path = unique_temp("remote-mcp-body");
-    let _hdr_guard = TempGuard(hdr_path.clone());
-    let _body_guard = TempGuard(body_path.clone());
+    validate_no_control_chars("server URL", &spec.url)?;
+    let temp_dir = create_private_temp_dir("remote-mcp")?;
+    let cfg_path = temp_dir.0.join("req.curl");
+    let hdr_path = temp_dir.0.join("hdr");
+    let body_path = temp_dir.0.join("body");
 
+    // Pass URL and headers (including Mcp-Session-Id) via a 0600 curl config
+    // file so session IDs never appear in /proc/<pid>/cmdline.
+    let mut config = format!("url = \"{}\"\n", curl_escape(&spec.url));
+    config.push_str(&format!("header = \"User-Agent: {}\"\n", curl_escape(USER_AGENT)));
+    config.push_str("header = \"Content-Type: application/json\"\n");
+    config.push_str("header = \"Accept: application/json, text/event-stream\"\n");
+    for (k, v) in &spec.extra_headers {
+        validate_no_control_chars("header name", k)?;
+        validate_no_control_chars("header value", v)?;
+        config.push_str(&format!("header = \"{}: {}\"\n", curl_escape(k), curl_escape(v)));
+    }
+    if let Some(sid) = session_id {
+        validate_no_control_chars("Mcp-Session-Id", sid)?;
+        config.push_str(&format!("header = \"Mcp-Session-Id: {}\"\n", curl_escape(sid)));
+    }
+    let mut cfg_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&cfg_path)
+        .map_err(|e| format!("error: failed to create curl config: {e}"))?;
+    cfg_file
+        .write_all(config.as_bytes())
+        .map_err(|e| format!("error: failed to write curl config: {e}"))?;
+
+    let max_filesize = MAX_BODY_BYTES.to_string();
     let mut cmd = Command::new("curl");
     cmd.args([
+        "-q",
         "-sS",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
         "--max-time",
         "30",
+        "--max-filesize",
+        &max_filesize,
         "-X",
         "POST",
-        "-A",
-        USER_AGENT,
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        "Accept: application/json, text/event-stream",
-        "-D",
+        "-K",
     ])
+    .arg(&cfg_path)
+    .arg("-D")
     .arg(&hdr_path)
     .arg("-o")
     .arg(&body_path)
-    .args(["-w", "%{http_code}", "--data-binary", "@-"]);
-
-    for (k, v) in &spec.extra_headers {
-        cmd.arg("-H").arg(format!("{k}: {v}"));
-    }
-    if let Some(sid) = session_id {
-        cmd.arg("-H").arg(format!("Mcp-Session-Id: {sid}"));
-    }
-    cmd.arg(&spec.url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    .args(["-w", "%{http_code}", "--data-binary", "@-"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -191,8 +259,8 @@ fn post_rpc(
 
     let status_str = String::from_utf8_lossy(&output.stdout);
     let status: u16 = status_str.trim().parse().unwrap_or(0);
-    let headers = fs::read_to_string(&hdr_path).unwrap_or_default();
-    let raw_body = fs::read_to_string(&body_path).unwrap_or_default();
+    let headers = read_bounded_string(&hdr_path, MAX_HEADER_BYTES, "response headers")?;
+    let raw_body = read_bounded_string(&body_path, MAX_BODY_BYTES, "response body")?;
     let new_sid = extract_session_id(&headers);
 
     if !(200..300).contains(&status) {
@@ -368,6 +436,9 @@ fn run() -> Result<(), String> {
                     "{}",
                     serde_json::to_string_pretty(&result).unwrap_or_default()
                 );
+                if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                    return Err("error: MCP tool returned isError=true".to_string());
+                }
                 return Ok(());
             }
             if let Some(items) = result.get("content").and_then(Value::as_array) {

@@ -493,50 +493,99 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         }
     }
 
-    // 5. Structured LGTM proof bound to current headRefOid
-    let mut review_bodies: Vec<&str> = Vec::new();
+    // 5. Structured LGTM proof bound to current headRefOid (latest chronological verdict wins)
+    struct ReviewEvent<'a> {
+        timestamp: &'a str,
+        order: usize,
+        body: &'a str,
+        review_state: Option<&'a str>,
+    }
+
+    let mut events: Vec<ReviewEvent<'_>> = Vec::new();
     if let Some(comments) = pr_json.get("comments").and_then(Json::as_array) {
         for c in comments {
             if let Some(b) = c.get("body").and_then(Json::as_str) {
-                review_bodies.push(b);
+                let ts = c.get("createdAt").and_then(Json::as_str).unwrap_or("");
+                let order = events.len();
+                events.push(ReviewEvent {
+                    timestamp: ts,
+                    order,
+                    body: b,
+                    review_state: None,
+                });
             }
         }
     }
     if let Some(reviews) = pr_json.get("reviews").and_then(Json::as_array) {
         for r in reviews {
             if let Some(b) = r.get("body").and_then(Json::as_str) {
-                review_bodies.push(b);
+                let ts = r
+                    .get("submittedAt")
+                    .and_then(Json::as_str)
+                    .or_else(|| r.get("createdAt").and_then(Json::as_str))
+                    .unwrap_or("");
+                let state = r.get("state").and_then(Json::as_str);
+                let order = events.len();
+                events.push(ReviewEvent {
+                    timestamp: ts,
+                    order,
+                    body: b,
+                    review_state: state,
+                });
             }
         }
     }
+    events.sort_by(|a, b| a.timestamp.cmp(b.timestamp).then_with(|| a.order.cmp(&b.order)));
 
-    let has_valid_lgtm = review_bodies.iter().any(|text| {
-        let reviewers = extract_header_values(text, "Cross-Harness-Reviewer");
-        let verdicts = extract_header_values(text, "Cross-Harness-Verdict");
-        let commits = extract_header_values(text, "Reviewed-Commit");
+    let mut latest_verdict: Option<String> = None;
+    for event in &events {
+        let reviewers = extract_header_values(event.body, "Cross-Harness-Reviewer");
+        let verdicts = extract_header_values(event.body, "Cross-Harness-Verdict");
+        let commits = extract_header_values(event.body, "Reviewed-Commit");
 
         let reviewer_ok = reviewers
             .iter()
             .any(|r| canonical_harness(r) == reviewer_canon);
-        let verdict_ok = verdicts
-            .iter()
-            .any(|v| v.trim().eq_ignore_ascii_case("LGTM"));
         let commit_ok = !head_sha.is_empty()
             && commits.iter().any(|c| {
                 let c_norm = c.trim().to_ascii_lowercase();
                 is_hex_sha(&c_norm, 7, 40) && head_sha.starts_with(&c_norm)
             });
 
-        reviewer_ok && verdict_ok && commit_ok
-    });
+        if !(reviewer_ok && commit_ok) {
+            continue;
+        }
+        if let Some(v) = verdicts.last() {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                latest_verdict = Some(trimmed.to_string());
+                continue;
+            }
+        }
+        if event
+            .review_state
+            .is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        {
+            latest_verdict = Some("CHANGES_REQUESTED".to_string());
+        }
+    }
 
-    if !has_valid_lgtm {
-        errors.push(format!(
-            "missing valid LGTM review comment bound to head commit '{head_sha}' \
-             (required lines: 'Cross-Harness-Reviewer: {}', 'Cross-Harness-Verdict: LGTM', \
-             'Reviewed-Commit: <sha>')",
-            cfg.reviewer
-        ));
+    match latest_verdict.as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("LGTM") => {}
+        Some(v) => {
+            errors.push(format!(
+                "latest review verdict for head commit '{head_sha}' by '{}' is '{v}' (expected 'LGTM')",
+                cfg.reviewer
+            ));
+        }
+        None => {
+            errors.push(format!(
+                "missing valid LGTM review comment bound to head commit '{head_sha}' \
+                 (required lines: 'Cross-Harness-Reviewer: {}', 'Cross-Harness-Verdict: LGTM', \
+                 'Reviewed-Commit: <sha>')",
+                cfg.reviewer
+            ));
+        }
     }
 
     if errors.is_empty() {
@@ -911,5 +960,71 @@ mod tests {
         assert!(validate_repo("-bad/repo").is_err());
         assert!(validate_repo("no-slash").is_err());
         assert!(validate_repo("a/b/c").is_err());
+    }
+
+    #[test]
+    fn blocks_when_later_changes_requested_overrides_earlier_lgtm() {
+        for later_verdict in ["CHANGES_REQUESTED", "REQUEST_CHANGES"] {
+            let raw = format!(
+                r#"{{
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                    "mergeStateStatus": "CLEAN",
+                    "headRefOid": "{SHA}",
+                    "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                    "statusCheckRollup": {GREEN_CHECK},
+                    "comments": [
+                        {{
+                            "createdAt": "2026-12-17T01:00:00Z",
+                            "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                        }}
+                    ],
+                    "reviews": [
+                        {{
+                            "submittedAt": "2026-12-17T01:05:00Z",
+                            "state": "CHANGES_REQUESTED",
+                            "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: {later_verdict}\nReviewed-Commit: 0123456789ab\n"
+                        }}
+                    ]
+                }}"#
+            );
+            let pr = JsonParser::new(&raw).parse().expect("valid test json");
+            let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains(later_verdict)),
+                "expected latest verdict '{later_verdict}' to block merge, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn passes_when_later_lgtm_supersedes_earlier_changes_requested() {
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [
+                    {{
+                        "createdAt": "2026-12-17T01:10:00Z",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ],
+                "reviews": [
+                    {{
+                        "submittedAt": "2026-12-17T01:05:00Z",
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: REQUEST_CHANGES\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ]
+            }}"#
+        );
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        evaluate_pr(&pr, &base_cfg()).expect("later LGTM should supersede earlier REQUEST_CHANGES");
     }
 }

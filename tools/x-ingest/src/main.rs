@@ -6,15 +6,16 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "<owner>/muse-hub-template";
 const ISSUE_TITLE: &str = "x-inbox";
 const DEFAULT_KIND: &str = "pattern";
 const TRIAGE_MIN_CONFIDENCE: f64 = 0.6;
+const MAX_HTTP_BYTES: usize = 2 * 1024 * 1024;
 const VALID_KINDS: [&str; 5] = ["artifact", "catalog", "pattern", "evidence", "noise"];
 const TRIAGE_QUESTIONS_JSON: &str = r#"{"kind":{"type":"choice","instructions":"このX投稿を最も適切な1カテゴリに分類せよ","criteria":{"artifact":"具体的なツール・ライブラリ・CLI・リポジトリ・製品リリース紹介","catalog":"複数ツールやリソースの一覧・まとめ・比較リスト","pattern":"設計パターン・運用ノウハウ・プロンプト/ワークフロー手法","evidence":"ベンチマーク・実測データ・障害事例・検証レポート","noise":"挨拶・雑談・宣伝のみ・技術的価値が薄い投稿"}}}"#;
 
@@ -88,10 +89,11 @@ fn run(enable_triage: bool) -> Result<Report, String> {
         let Some(tweet_id) = extract_tweet_id(&url) else {
             continue;
         };
-        if !known.insert(tweet_id.clone()) {
+        if known.contains(&tweet_id) {
             report.skipped += 1;
             continue;
         }
+        known.insert(tweet_id.clone());
         match fetch_tweet(&url) {
             Ok(text) => {
                 let kind = match decision_bin.as_deref() {
@@ -107,8 +109,15 @@ fn run(enable_triage: bool) -> Result<Report, String> {
                 appended.push(record_line_with_kind(&tweet_id, &url, &text, kind));
                 report.new_count += 1;
             }
-            Err(_) => {
-                appended.push(record_line(&tweet_id, &url, ""));
+            Err(err) => {
+                eprintln!("x-ingest: fetch failed for tweet {tweet_id}: {err}");
+                appended.push(record_line_with_stage(
+                    &tweet_id,
+                    &url,
+                    "",
+                    DEFAULT_KIND,
+                    "none",
+                ));
                 report.failed += 1;
             }
         }
@@ -216,8 +225,18 @@ fn load_known_ids(paths: &[&Path]) -> Result<HashSet<String>, String> {
 fn fetch_issue_urls() -> Result<Vec<String>, String> {
     let out = Command::new("gh")
         .args([
-            "issue", "list", "-R", REPO, "--search", ISSUE_TITLE,
-            "--state", "all", "--limit", "5", "--json", "number,title",
+            "issue",
+            "list",
+            "-R",
+            REPO,
+            "--search",
+            ISSUE_TITLE,
+            "--state",
+            "all",
+            "--limit",
+            "5",
+            "--json",
+            "number,title",
         ])
         .output()
         .map_err(|e| format!("gh issue list: {e}"))?;
@@ -228,7 +247,18 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
         ));
     }
     let listing = String::from_utf8_lossy(&out.stdout);
-    let Some(number) = first_number_field(&listing, "number") else {
+    let title_marker = format!("\"title\":\"{}\"", ISSUE_TITLE);
+    let Some(title_idx) = listing.find(&title_marker) else {
+        return Ok(Vec::new());
+    };
+    let object_start = listing[..title_idx].rfind('{').unwrap_or(0);
+    let object_end = listing[title_idx..]
+        .find('}')
+        .map(|i| title_idx + i)
+        .unwrap_or(listing.len());
+    let object = &listing[object_start..object_end];
+    let number = first_number_field(object, "number");
+    let Some(number) = number else {
         return Ok(Vec::new());
     };
 
@@ -380,8 +410,8 @@ fn extract_oembed_paragraph(html: &str) -> String {
 }
 
 fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // `&amp;` は最後にデコードし、`&amp;lt;` が `<` に二重デコードされるのを防ぐ。
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -389,31 +419,47 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
         .replace("&mdash;", "—")
+        .replace("&amp;", "&")
 }
 
 /// `curl` に委譲する。TLS と HTTP/2 を自前で実装しないため。
 fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("refusing non-HTTPS or malformed URL".into());
+    }
+    let max_filesize = MAX_HTTP_BYTES.to_string();
+    let timeout_secs = timeout.as_secs().to_string();
     let out = Command::new("curl")
         .args([
+            "-q",
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
             "--max-time",
-            &timeout.as_secs().to_string(),
+            &timeout_secs,
+            "--max-filesize",
+            &max_filesize,
             "-H",
             "Accept: application/json",
+            "--",
             url,
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
-        return Err("curl failed".into());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first_line = stderr.lines().next().unwrap_or("curl failed").trim();
+        return Err(format!("curl failed: {first_line}"));
     }
-    let mut s = String::new();
-    std::io::Cursor::new(out.stdout)
-        .read_to_string(&mut s)
-        .map_err(|e| format!("read: {e}"))?;
-    Ok(s)
+    if out.stdout.len() > MAX_HTTP_BYTES {
+        return Err(format!("response exceeded {MAX_HTTP_BYTES} byte limit"));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("read: {e}"))
 }
 
 /// JSON 文字列フィールドを取り出す。`\"` や `\uXXXX` を復元する。
@@ -451,38 +497,90 @@ fn json_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// JSON 文字列の中身として安全な形へエスケープする（制御文字を含む）。
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn record_line(tweet_id: &str, url: &str, text: &str) -> String {
     record_line_with_kind(tweet_id, url, text, DEFAULT_KIND)
 }
 
 fn record_line_with_kind(tweet_id: &str, url: &str, text: &str, kind: &str) -> String {
+    record_line_with_stage(tweet_id, url, text, kind, "post_fetched")
+}
+
+fn record_line_with_stage(
+    tweet_id: &str,
+    url: &str,
+    text: &str,
+    kind: &str,
+    verification_stage: &str,
+) -> String {
     let safe_kind = VALID_KINDS
         .iter()
         .copied()
         .find(|&k| k == kind)
         .unwrap_or(DEFAULT_KIND);
+    let safe_stage = match verification_stage {
+        "none" | "post_fetched" | "link_verified" | "hands_on" => verification_stage,
+        _ => "none",
+    };
     let truncated: String = text.chars().take(80).collect();
-    let summary = truncated
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
+    let summary = json_escape(&truncated);
+    let url_escaped = json_escape(url);
     format!(
-        r#"{{"tweet_id":"{tweet_id}","url":"{url}","published_at":null,"captured_at":"{}","kind":"{safe_kind}","target":["shared"],"signal_quality":"unverified","verification_stage":"post_fetched","action_status":"triage","summary":"{summary}","extracted_urls":[],"linked_tools":[],"duplicate_of":null}}"#,
+        r#"{{"tweet_id":"{tweet_id}","url":"{url_escaped}","published_at":null,"captured_at":"{}","kind":"{safe_kind}","target":["shared"],"signal_quality":"unverified","verification_stage":"{safe_stage}","action_status":"triage","summary":"{summary}","extracted_urls":[],"linked_tools":[],"duplicate_of":null}}"#,
         now_iso()
     )
 }
 
+/// 外部 `date` コマンドに依存しない UTC RFC 3339 タイムスタンプ生成（Linux/macOS/BSD 共通）。
 fn now_iso() -> String {
-    let out = Command::new("date")
-        .arg("+%Y-%m-%dT%H:%M:%S%:z")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "1970-01-01T00:00:00+00:00".into());
-    out
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_rfc3339(secs)
+}
+
+fn format_unix_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
 }
 
 fn doctor() {
@@ -516,7 +614,11 @@ fn doctor() {
             println!(
                 "hub: {} ({})",
                 root.display(),
-                if records.exists() { "records あり" } else { "records なし" }
+                if records.exists() {
+                    "records あり"
+                } else {
+                    "records なし"
+                }
             );
         }
         Err(e) => {
@@ -553,10 +655,14 @@ mod tests {
 
     #[test]
     fn extracts_x_urls_from_issue_json() {
+        // gh issue view の実際の形。前置きがあっても拾えること。
         let json = r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
         let urls = extract_x_urls(json);
         assert_eq!(urls.len(), 1);
-        assert_eq!(urls[0], "https://x.com/kalipusitkk/status/2128768773981131181");
+        assert_eq!(
+            urls[0],
+            "https://x.com/kalipusitkk/status/2128768773981131181"
+        );
     }
 
     #[test]
@@ -592,6 +698,12 @@ mod tests {
     }
 
     #[test]
+    fn decode_html_entities_does_not_double_decode_amp() {
+        assert_eq!(decode_html_entities("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(decode_html_entities("a &amp; b &lt; c"), "a & b < c");
+    }
+
+    #[test]
     fn rejects_oembed_error_payload() {
         let sample = r#"{"error":"Sorry, you are not authorized to see this status."}"#;
         assert!(parse_oembed_text(sample).is_err());
@@ -602,6 +714,31 @@ mod tests {
         let line = record_line("123", "https://x.com/a/status/123", "summary text");
         assert!(line.contains("\"tweet_id\":\"123\""));
         assert!(line.contains("\"captured_at\":\"20"));
+        assert_eq!(
+            json_field(&line, "verification_stage").as_deref(),
+            Some("post_fetched")
+        );
+    }
+
+    #[test]
+    fn record_line_with_stage_records_failed_fetch_as_none() {
+        let line = record_line_with_stage("123", "https://x.com/a/status/123", "", DEFAULT_KIND, "none");
+        assert_eq!(
+            json_field(&line, "verification_stage").as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn format_unix_rfc3339_produces_portable_utc_timestamps() {
+        assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_unix_rfc3339(1_765_977_600), "2025-12-17T13:20:00+00:00");
+    }
+
+    #[test]
+    fn http_get_rejects_non_https_urls() {
+        assert!(http_get("http://publish.x.com/oembed", Duration::from_secs(1)).is_err());
+        assert!(http_get("file:///etc/passwd", Duration::from_secs(1)).is_err());
     }
 
     #[test]
@@ -631,7 +768,10 @@ mod tests {
         raw.push_str("tail");
         let line = record_line("123", "https://x.com/a/status/123", &raw);
         let expected = format!("{}\"", "a".repeat(79));
-        assert_eq!(json_field(&line, "summary").as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            json_field(&line, "summary").as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[test]

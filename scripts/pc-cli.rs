@@ -3,7 +3,8 @@
 //!
 //! Rust port of `muse-hub/scripts/pc-cli` with the same subcommands, output
 //! and exit codes. HTTP goes through `curl` so no TLS crate is needed, and the
-//! bearer token is passed in a 0600 curl config file (never argv).
+//! bearer token is passed in a 0600 curl config file inside a 0700 temp dir
+//! (never argv).
 //!
 //! Authentication priority:
 //! 1. SEP-1046 OAuth 2.1 `client_credentials` + RFC 7523 `private_key_jwt` (ES256)
@@ -23,13 +24,125 @@
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const DEFAULT_BASE_URL: &str = "https://pc-gw.example.invalid";
 const USER_AGENT: &str = "pc-cli/1.1";
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
+    let nanos = monotonic_nanos();
+    let pid = std::process::id();
+    let base = env::temp_dir();
+    for attempt in 0..16u32 {
+        let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{attempt}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempDirGuard(candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("error: failed to create private temp dir: {e}")),
+        }
+    }
+    Err("error: could not allocate private temp dir".to_string())
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!("error: {label} contains invalid control characters"));
+    }
+    Ok(())
+}
+
+fn is_loopback_host(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        if let Some(end) = authority.find(']') {
+            let host = &authority[1..end];
+            let rest = &authority[end + 1..];
+            let port_ok = rest.is_empty()
+                || rest
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            return port_ok && host == "::1";
+        }
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn validate_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("error: PC_CLI_URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("error: PC_CLI_URL contains invalid characters".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err(format!("error: invalid PC_CLI_URL `{raw}`"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !is_loopback_host(authority) {
+            return Err(format!(
+                "error: refusing non-HTTPS PC_CLI_URL `{raw}` (http:// is only allowed for localhost/127.0.0.1/[::1])"
+            ));
+        }
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "error: unsupported PC_CLI_URL scheme `{raw}` (expected https:// or loopback http://)"
+    ))
+}
+
+fn curl_proto_args(url: &str) -> &'static [&'static str] {
+    if url.starts_with("https://") {
+        &["--proto", "=https", "--tlsv1.2"]
+    } else {
+        &["--proto", "=http"]
+    }
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("error: cannot read response body: {e}")),
+    };
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("error: cannot read response body: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "error: response exceeded {max_bytes} byte limit"
+        ));
+    }
+    Ok(buf)
+}
 
 fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -145,7 +258,7 @@ fn der_ecdsa_to_p1363(der: &[u8]) -> Result<[u8; 64], String> {
 
 fn sign_es256_jwt(key_path: &Path, kid: &str, client_id: &str, audience: &str) -> Result<String, String> {
     let iat = now_secs();
-    let exp = iat + 60;
+    let exp = iat.saturating_add(60);
     let jti = format!("pc-{}-{:x}", std::process::id(), monotonic_nanos());
     let header = json!({ "alg": "ES256", "typ": "JWT", "kid": kid });
     let payload = json!({
@@ -198,11 +311,21 @@ fn token_cache_path() -> PathBuf {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
+    let safe_user = if safe_user.is_empty() {
+        "user".to_string()
+    } else {
+        safe_user
+    };
     base.join(format!("pc-cli-oauth-{safe_user}.json"))
 }
 
 fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<String> {
-    let raw = fs::read_to_string(token_cache_path()).ok()?;
+    let path = token_cache_path();
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
     let doc: Value = serde_json::from_str(&raw).ok()?;
     if doc["base_url"].as_str()? != base_url
         || doc["client_id"].as_str()? != client_id
@@ -211,18 +334,17 @@ fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<S
         return None;
     }
     let exp = doc["exp"].as_u64()?;
-    if now_secs() + 60 >= exp {
+    if now_secs().saturating_add(60) >= exp {
         return None;
     }
     doc["access_token"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
         .map(String::from)
 }
 
 fn write_cached_m2m_token(base_url: &str, client_id: &str, kid: &str, token: &str, exp: u64) {
     let path = token_cache_path();
-    let _ = fs::remove_file(&path);
     let body = json!({
         "base_url": base_url,
         "client_id": client_id,
@@ -230,23 +352,33 @@ fn write_cached_m2m_token(base_url: &str, client_id: &str, kid: &str, token: &st
         "access_token": token,
         "exp": exp,
     });
-    if let Ok(mut f) = fs::OpenOptions::new()
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        ".pc-cli-oauth-{}-{}.tmp",
+        std::process::id(),
+        monotonic_nanos()
+    ));
+    let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
-    {
-        let _ = f.write_all(body.to_string().as_bytes());
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.to_string().as_bytes()));
+    if written.is_err() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
 fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, u64), String> {
-    let dir = env::temp_dir();
-    let unique = format!("pc-cli-tok-{}-{}", std::process::id(), monotonic_nanos());
-    let cfg_path = dir.join(format!("{unique}.curl"));
-    let body_path = dir.join(format!("{unique}.body"));
-
     let token_url = format!("{base_url}/token");
+    validate_no_control_chars("token URL", &token_url)?;
+
+    let temp_dir = create_private_temp_dir("pc-cli-tok")?;
+    let cfg_path = temp_dir.0.join("req.curl");
+    let body_path = temp_dir.0.join("resp.body");
+
     let config = format!(
         "url = \"{}\"\nheader = \"User-Agent: {USER_AGENT}\"\nheader = \"Accept: application/json\"\nheader = \"Content-Type: application/x-www-form-urlencoded\"\n",
         curl_escape(&token_url)
@@ -260,19 +392,13 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
     file.write_all(config.as_bytes())
         .map_err(|err| format!("error: cannot write curl config: {err}"))?;
 
-    // Pre-create the response body as 0600/create_new: curl -o truncates an
-    // existing file without changing its mode, whereas a curl-created file
-    // would fall back to the umask default (e.g. 0664) in the shared temp dir
-    // and expose the access_token in the response to other local users.
-    if let Err(err) = fs::OpenOptions::new()
+    // Pre-create the response body as 0600/create_new inside the 0700 temp dir.
+    fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&body_path)
-    {
-        let _ = fs::remove_file(&cfg_path);
-        return Err(format!("error: cannot create token response file: {err}"));
-    }
+        .map_err(|err| format!("error: cannot create token response file: {err}"))?;
 
     let form_body = format!(
         "grant_type=client_credentials&client_assertion_type={}&client_assertion={}",
@@ -280,8 +406,11 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
         percent_encode(assertion)
     );
 
-    let mut child = match Command::new("curl")
-        .args(["-q", "-sS", "--max-time", "30", "-K"])
+    let max_filesize = MAX_RESPONSE_BYTES.to_string();
+    let mut child = Command::new("curl")
+        .args(["-q", "-sS", "--max-time", "30", "--max-filesize", &max_filesize])
+        .args(curl_proto_args(&token_url))
+        .arg("-K")
         .arg(&cfg_path)
         .args(["-X", "POST", "--data-binary", "@-", "-o"])
         .arg(&body_path)
@@ -290,29 +419,15 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => {
-            let _ = fs::remove_file(&cfg_path);
-            let _ = fs::remove_file(&body_path);
-            return Err(format!("error: cannot run curl: {err}"));
-        }
-    };
+        .map_err(|err| format!("error: cannot run curl: {err}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(form_body.as_bytes());
     }
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(err) => {
-            let _ = fs::remove_file(&cfg_path);
-            let _ = fs::remove_file(&body_path);
-            return Err(format!("error: curl token exchange failed: {err}"));
-        }
-    };
-    let _ = fs::remove_file(&cfg_path);
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("error: curl token exchange failed: {err}"))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(&body_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "error: token exchange request failed: {}",
@@ -323,8 +438,7 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
         .trim()
         .parse()
         .unwrap_or(0);
-    let raw = fs::read(&body_path).unwrap_or_default();
-    let _ = fs::remove_file(&body_path);
+    let raw = read_bounded_file(&body_path, MAX_RESPONSE_BYTES)?;
     let body: Value = serde_json::from_slice(&raw)
         .map_err(|_| format!("error: token endpoint returned non-JSON (HTTP {code})"))?;
     if code != 200 {
@@ -336,8 +450,9 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
         .filter(|s| !s.is_empty())
         .ok_or("error: token endpoint response missing access_token")?
         .to_string();
+    validate_no_control_chars("access_token", &access_token)?;
     let expires_in = body["expires_in"].as_u64().unwrap_or(900);
-    Ok((access_token, now_secs() + expires_in))
+    Ok((access_token, now_secs().saturating_add(expires_in)))
 }
 
 fn read_env_file_key(path: &Path, key: &str) -> Option<String> {
@@ -411,6 +526,7 @@ fn resolve_token(base_url: &str) -> Result<String, String> {
     if let Ok(token) = env::var("PC_CLI_TOKEN") {
         let token = token.trim();
         if !token.is_empty() {
+            validate_no_control_chars("PC_CLI_TOKEN", token)?;
             return Ok(token.to_string());
         }
     }
@@ -423,6 +539,7 @@ fn resolve_token(base_url: &str) -> Result<String, String> {
             if let Some(value) = line.strip_prefix("CLI_TOKEN=") {
                 let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
                 if !value.is_empty() {
+                    validate_no_control_chars("CLI_TOKEN", value)?;
                     return Ok(value.to_string());
                 }
             }
@@ -450,10 +567,12 @@ fn http_json(
     token: &str,
     payload: Option<&Value>,
 ) -> Result<Response, String> {
-    let dir = env::temp_dir();
-    let unique = format!("pc-cli-{}-{}", std::process::id(), monotonic_nanos());
-    let cfg_path = dir.join(format!("{unique}.curl"));
-    let body_path = dir.join(format!("{unique}.body"));
+    validate_no_control_chars("request URL", url)?;
+    validate_no_control_chars("bearer token", token)?;
+
+    let temp_dir = create_private_temp_dir("pc-cli")?;
+    let cfg_path = temp_dir.0.join("req.curl");
+    let body_path = temp_dir.0.join("resp.body");
 
     let mut config = format!("url = \"{}\"\n", curl_escape(url));
     config.push_str(&format!(
@@ -466,20 +585,29 @@ fn http_json(
         config.push_str("header = \"Content-Type: application/json\"\n");
     }
 
-    let write_cfg = || -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&cfg_path)?;
-        file.write_all(config.as_bytes())
-    };
-    if let Err(err) = write_cfg() {
-        return Err(format!("error: cannot write curl config: {err}"));
-    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&cfg_path)
+        .map_err(|err| format!("error: cannot write curl config: {err}"))?;
+    file.write_all(config.as_bytes())
+        .map_err(|err| format!("error: cannot write curl config: {err}"))?;
 
+    // Pre-create response body as 0600 inside the 0700 temp dir so sensitive
+    // tool outputs (e.g. `pc-cli read`) are never world-readable.
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&body_path)
+        .map_err(|err| format!("error: cannot create response body file: {err}"))?;
+
+    let max_filesize = MAX_RESPONSE_BYTES.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-sS", "--max-time", "110", "-K"])
+    cmd.args(["-q", "-sS", "--max-time", "110", "--max-filesize", &max_filesize])
+        .args(curl_proto_args(url))
+        .arg("-K")
         .arg(&cfg_path)
         .arg("-o")
         .arg(&body_path)
@@ -507,10 +635,8 @@ fn http_json(
     let output = child
         .wait_with_output()
         .map_err(|err| format!("error: curl failed: {err}"))?;
-    let _ = fs::remove_file(&cfg_path);
 
     if !output.status.success() {
-        let _ = fs::remove_file(&body_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "error: request failed: {}",
@@ -521,8 +647,7 @@ fn http_json(
         .trim()
         .parse()
         .unwrap_or(0);
-    let raw = fs::read(&body_path).unwrap_or_default();
-    let _ = fs::remove_file(&body_path);
+    let raw = read_bounded_file(&body_path, MAX_RESPONSE_BYTES)?;
     let body = if raw.is_empty() {
         json!({})
     } else {
@@ -672,10 +797,14 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let base_url = env::var("PC_CLI_URL")
-        .unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
-        .trim_end_matches('/')
-        .to_string();
+    let raw_url = env::var("PC_CLI_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
+    let base_url = match validate_base_url(&raw_url) {
+        Ok(url) => url,
+        Err(err) => {
+            eprintln!("{err}");
+            return std::process::ExitCode::from(2);
+        }
+    };
     let token = match resolve_token(&base_url) {
         Ok(token) => token,
         Err(err) => {
