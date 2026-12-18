@@ -3,15 +3,32 @@
 ## 概要
 
 Muse を含む複数の AI エージェント環境（マルチハーネス）で共有する
-コンテキストとツール群のテンプレートです。精選されたコンテキスト文書、
-pc-cli、remote-mcp、x-ingest 関連のツールを含みます。
+コンテキストとツール群のテンプレート（Tier 0 公開版）です。精選されたコンテキスト文書、
+`pc-cli`、`remote-mcp`、`x-ingest` 関連のツールを含みます。
 
-## 構成
+## クイックスタート
 
-- `context.md` / `index.md` — 共有コンテキストと索引
-- `scripts/` — 運用スクリプト群
-- `skills/` — スキル定義
-- `tools/` — ツール群
+```bash
+git clone https://github.com/Seduce0068/muse-hub-template
+cd muse-hub-template
+
+# 1. OKF インデックスと JSONL 整合性を検証
+python3 scripts/validate.py
+
+# 2. 生成物（x-knowledge/tool-candidates.md）の最新性を検証
+python3 scripts/render-tools.py --check
+```
+
+## 構成と導線
+
+| パス | 内容 | 入口 |
+| --- | --- | --- |
+| `AGENTS.md` | エージェント向け指示・Tier 0 境界・ローカル検証手順 | [AGENTS.md](AGENTS.md) |
+| `index.md` / `context.md` | 共有コンテキストと索引 | [index.md](index.md) / [context.md](context.md) |
+| `scripts/` | 検証・描画・運用スクリプト群（`pc-cli`, `remote-mcp` 等） | `scripts/validate.py` |
+| `skills/` | 再利用可能なスキル定義 | [skills/last30days/README.md](skills/last30days/README.md) |
+| `tools/` | 補助ツール群（`x-ingest`） | [tools/x-ingest/README.md](tools/x-ingest/README.md) |
+| `x-knowledge/` | 構造化 JSONL とツール候補一覧 | [x-knowledge/tool-candidates.md](x-knowledge/tool-candidates.md) |
 
 ## サニタイズ方針
 
@@ -26,4 +43,4 @@ pc-cli、remote-mcp、x-ingest 関連のツールを含みます。
 ## ライセンス
 
 AGPL-3.0（GNU Affero General Public License v3.0）。
-詳細は `LICENSE` を参照してください。
+詳細は [LICENSE](LICENSE) を参照してください。
