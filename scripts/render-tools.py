@@ -81,5 +81,24 @@ lines += [
     "",
 ]
 
-(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
-print(f"生成: {len(tools)} 件")
+out_path = root / "x-knowledge/tool-candidates.md"
+rendered = "\n".join(lines)
+
+if "--check" in sys.argv[1:]:
+    def strip_generated_at(text: str) -> str:
+        return "\n".join(
+            line for line in text.splitlines()
+            if not line.startswith('  at: "')
+        )
+
+    if not out_path.exists():
+        print(f"NG: {out_path.relative_to(root)} が存在しません。`python3 scripts/render-tools.py` を実行してください。", file=sys.stderr)
+        sys.exit(1)
+    current = out_path.read_text(encoding="utf-8")
+    if strip_generated_at(current) != strip_generated_at(rendered):
+        print(f"NG: {out_path.relative_to(root)} が tools.jsonl と乖離しています。`python3 scripts/render-tools.py` を再実行してください。", file=sys.stderr)
+        sys.exit(1)
+    print(f"OK: {out_path.relative_to(root)} は最新 ({len(tools)} 件)")
+else:
+    out_path.write_text(rendered, encoding="utf-8")
+    print(f"生成: {len(tools)} 件")
