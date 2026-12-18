@@ -29,6 +29,12 @@ def validate_base_url(raw_url: str) -> str:
         print("error: invalid PC_CLI_URL (empty or contains control/whitespace characters)", file=sys.stderr)
         sys.exit(2)
     parsed = urllib.parse.urlsplit(url)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        print(
+            "error: invalid PC_CLI_URL (userinfo, query, and fragment are not allowed)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     if parsed.scheme == "https" and parsed.netloc:
         return url
     if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}:
@@ -98,7 +104,12 @@ def http_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = _read_bounded(resp).decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw) if raw.strip() else {}
+            if not raw.strip():
+                return resp.status, {}
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return resp.status, {"ok": False, "error": f"non-JSON response: {exc.msg}"}
     except urllib.error.HTTPError as exc:
         raw = _read_bounded(exc).decode("utf-8", errors="replace")
         try:
@@ -178,7 +189,7 @@ def main() -> int:
 
     if args.cmd == "tools":
         code, body = http_json("GET", f"{base_url}/cli/tools", token)
-        if code != 200:
+        if code != 200 or not isinstance(body, dict) or body.get("ok") is False:
             if as_json:
                 print(json.dumps(body, ensure_ascii=False, indent=2))
             else:

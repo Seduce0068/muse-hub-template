@@ -12,3 +12,5 @@ ExecStart=%h/.local/bin/x-ingest run
 StandardOutput=journal
 StandardError=journal
 TimeoutStartSec=900
+NoNewPrivileges=yes
+UMask=0077
