@@ -316,16 +316,17 @@ struct GatePass {
     checks_count: usize,
 }
 
-fn canonical_harness(raw: &str) -> String {
+fn canonical_harness(raw: &str) -> Option<&'static str> {
     let norm = raw.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "gemini" | "gemini-task" | "gemini-app" | "gemini-cli" | "google-gemini" => {
-            "gemini".to_string()
-        }
-        "dsh" | "dsh-headless" | "deepseek-harness" => "dsh".to_string(),
-        "opencode" | "opencode-desktop" => "opencode".to_string(),
-        "agy" | "antigravity" => "antigravity".to_string(),
-        other => other.to_string(),
+        "gemini" | "gemini-task" | "gemini-app" | "gemini-cli" | "google-gemini" => Some("gemini"),
+        "dsh" | "dsh-headless" | "deepseek-harness" => Some("dsh"),
+        "opencode" | "opencode-desktop" | "opencode-cli" => Some("opencode"),
+        "agy" | "antigravity" | "antigravity-cli" => Some("agy"),
+        "human" | "manual" => Some("human"),
+        "bot" | "ci" | "github-actions" | "dependabot" | "renovate" => Some("bot"),
+        "claude" | "claude-code" => Some("claude"),
+        _ => None,
     }
 }
 
@@ -398,29 +399,49 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
 
     // 1. Author-Harness fail-closed check
     let author_vals = extract_header_values(body, "Author-Harness");
-    let reviewer_canon = canonical_harness(&cfg.reviewer);
+    let reviewer_canon = match canonical_harness(&cfg.reviewer) {
+        Some(r) => r.to_string(),
+        None => {
+            errors.push(format!(
+                "unknown reviewer harness '{}': must be a known canonical harness or alias",
+                cfg.reviewer
+            ));
+            String::new()
+        }
+    };
     let mut author_canon = String::new();
     if author_vals.is_empty() {
         errors.push("missing 'Author-Harness:' declaration in PR body".to_string());
     } else {
-        let first = canonical_harness(&author_vals[0]);
-        let conflicting = author_vals
-            .iter()
-            .any(|v| canonical_harness(v) != first);
-        if conflicting {
-            errors.push(format!(
-                "conflicting 'Author-Harness:' declarations: {:?}",
-                author_vals
-            ));
-        } else if first.is_empty() {
-            errors.push("empty 'Author-Harness:' value".to_string());
-        } else if first == reviewer_canon {
-            errors.push(format!(
-                "SELF_MERGE_BLOCKED: Author-Harness '{}' matches reviewer '{}'",
-                author_vals[0], cfg.reviewer
-            ));
-        } else {
-            author_canon = first;
+        let mut parsed_authors = Vec::with_capacity(author_vals.len());
+        let mut has_unknown = false;
+        for raw in &author_vals {
+            match canonical_harness(raw) {
+                Some(c) => parsed_authors.push(c),
+                None => {
+                    has_unknown = true;
+                    errors.push(format!(
+                        "unknown or decorated 'Author-Harness:' value '{}': expected canonical token (dsh|agy|opencode|gemini|human|bot|claude)",
+                        raw
+                    ));
+                }
+            }
+        }
+        if !has_unknown {
+            let first = parsed_authors[0];
+            if parsed_authors.iter().any(|c| *c != first) {
+                errors.push(format!(
+                    "conflicting 'Author-Harness:' declarations: {:?}",
+                    author_vals
+                ));
+            } else if !reviewer_canon.is_empty() && first == reviewer_canon {
+                errors.push(format!(
+                    "SELF_MERGE_BLOCKED: Author-Harness '{}' matches reviewer '{}'",
+                    author_vals[0], cfg.reviewer
+                ));
+            } else {
+                author_canon = first.to_string();
+            }
         }
     }
 
@@ -543,9 +564,10 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         let verdicts = extract_header_values(event.body, "Cross-Harness-Verdict");
         let commits = extract_header_values(event.body, "Reviewed-Commit");
 
-        let reviewer_ok = reviewers
-            .iter()
-            .any(|r| canonical_harness(r) == reviewer_canon);
+        let reviewer_ok = !reviewer_canon.is_empty()
+            && reviewers
+                .iter()
+                .any(|r| canonical_harness(r) == Some(reviewer_canon.as_str()));
         let commit_ok = !head_sha.is_empty()
             && commits.iter().any(|c| {
                 let c_norm = c.trim().to_ascii_lowercase();
@@ -1026,5 +1048,43 @@ mod tests {
         );
         let pr = JsonParser::new(&raw).parse().expect("valid test json");
         evaluate_pr(&pr, &base_cfg()).expect("later LGTM should supersede earlier REQUEST_CHANGES");
+    }
+
+    #[test]
+    fn canonical_harness_normalizes_aliases_and_rejects_unknown_or_decorated() {
+        assert_eq!(canonical_harness("agy"), Some("agy"));
+        assert_eq!(canonical_harness("antigravity"), Some("agy"));
+        assert_eq!(canonical_harness("gemini-task"), Some("gemini"));
+        assert_eq!(canonical_harness("deepseek-harness"), Some("dsh"));
+        assert_eq!(canonical_harness("github-actions"), Some("bot"));
+        assert_eq!(canonical_harness("claude-code"), Some("claude"));
+        // Fail-closed against bypasses via markdown decoration or suffixes
+        assert_eq!(canonical_harness("`gemini`"), None);
+        assert_eq!(canonical_harness("gemini (VM)"), None);
+        assert_eq!(canonical_harness("unknown-agent"), None);
+    }
+
+    #[test]
+    fn blocks_decorated_or_unknown_author_harness_fail_closed() {
+        for bad_author in ["`gemini`", "gemini (Gemini Task)", "unknown-harness"] {
+            let body = format!("Summary\n\nAuthor-Harness: {bad_author}\nReview-Request: gemini-task\n");
+            let pr = make_pr_json("OPEN", false, &body, "CLEAN", GREEN_CHECK, VALID_LGTM);
+            let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.contains("unknown or decorated 'Author-Harness:'")),
+                "expected fail-closed error for {bad_author}, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_agy_antigravity_self_merge_equivalence() {
+        let mut cfg = base_cfg();
+        cfg.reviewer = "agy".to_string();
+        let body = "Summary\n\nAuthor-Harness: antigravity\nReview-Request: gemini-task\n";
+        let lgtm = "Cross-Harness-Reviewer: agy\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n";
+        let pr = make_pr_json("OPEN", false, body, "CLEAN", GREEN_CHECK, lgtm);
+        let errs = evaluate_pr(&pr, &cfg).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("SELF_MERGE_BLOCKED")));
     }
 }

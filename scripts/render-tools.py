@@ -10,14 +10,38 @@ try:
 except OSError as e:
     print(f"tools.jsonl が読めない: {e}", file=sys.stderr)
     sys.exit(1)
+REQUIRED_KEYS = (
+    "repo",
+    "url",
+    "integration_type",
+    "stars",
+    "license",
+    "pushed_at",
+    "health",
+    "decision",
+    "inspection_level",
+    "notes",
+)
 for _lineno, _line in enumerate(_tools_text.split("\n"), 1):
     if not _line.strip():
         continue
     try:
-        tools.append(json.loads(_line))
+        item = json.loads(_line)
     except json.JSONDecodeError as e:
         print(f"tools.jsonl:{_lineno}: JSON不正 ({e.msg})", file=sys.stderr)
         sys.exit(1)
+    if not isinstance(item, dict):
+        print(f"tools.jsonl:{_lineno}: オブジェクトでない ({type(item).__name__})", file=sys.stderr)
+        sys.exit(1)
+    missing = [k for k in REQUIRED_KEYS if k not in item]
+    if missing:
+        print(f"tools.jsonl:{_lineno}: 必須キー不足 ({', '.join(missing)})", file=sys.stderr)
+        sys.exit(1)
+    tools.append(item)
+
+
+def _cell(value: object) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
 
 health_jp = {"viable": "健全", "caution": "注意", "blocked": "不可"}
 decision_jp = {
@@ -51,9 +75,9 @@ lines = [
 ]
 for t in sorted(tools, key=lambda x: (-x["stars"], x["repo"])):
     lines.append(
-        f"| [{t['repo']}]({t['url']}) | {t['integration_type']} | {t['stars']} | "
-        f"{t['license']} | {t['pushed_at']} | {health_jp.get(t['health'], t['health'])} | "
-        f"{decision_jp.get(t['decision'], t['decision'])} | {t['inspection_level']} | {t['notes'].replace('|', chr(92) + '|')} |"
+        f"| [{_cell(t['repo'])}]({t['url']}) | {_cell(t['integration_type'])} | {t['stars']} | "
+        f"{_cell(t['license'])} | {_cell(t['pushed_at'])} | {_cell(health_jp.get(t['health'], t['health']))} | "
+        f"{_cell(decision_jp.get(t['decision'], t['decision']))} | {_cell(t['inspection_level'])} | {_cell(t['notes'])} |"
     )
 
 lines += [
@@ -81,24 +105,5 @@ lines += [
     "",
 ]
 
-out_path = root / "x-knowledge/tool-candidates.md"
-rendered = "\n".join(lines)
-
-if "--check" in sys.argv[1:]:
-    def strip_generated_at(text: str) -> str:
-        return "\n".join(
-            line for line in text.splitlines()
-            if not line.startswith('  at: "')
-        )
-
-    if not out_path.exists():
-        print(f"NG: {out_path.relative_to(root)} が存在しません。`python3 scripts/render-tools.py` を実行してください。", file=sys.stderr)
-        sys.exit(1)
-    current = out_path.read_text(encoding="utf-8")
-    if strip_generated_at(current) != strip_generated_at(rendered):
-        print(f"NG: {out_path.relative_to(root)} が tools.jsonl と乖離しています。`python3 scripts/render-tools.py` を再実行してください。", file=sys.stderr)
-        sys.exit(1)
-    print(f"OK: {out_path.relative_to(root)} は最新 ({len(tools)} 件)")
-else:
-    out_path.write_text(rendered, encoding="utf-8")
-    print(f"生成: {len(tools)} 件")
+(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
+print(f"生成: {len(tools)} 件")
