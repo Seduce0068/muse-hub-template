@@ -56,11 +56,14 @@ command -v rust-script >/dev/null 2>&1 || { echo "pc-cli-bootstrap: rust-script 
 install_launcher() { # $1 = repo file name, $2 = command name
   local source="scripts/$1"
   local target="$CARGO_HOME/bin/$1"
+  local launcher="$CARGO_HOME/bin/$2"
+  local tmp
   fetch_script "$source" "$target"
   chmod 600 "$target"
-  printf '#!/usr/bin/env bash\nexec rust-script "%s" "$@"\n' "$target" \
-    > "$CARGO_HOME/bin/$2"
-  chmod 700 "$CARGO_HOME/bin/$2"
+  tmp="$(umask 077 && mktemp "${launcher}.tmp.XXXXXX")"
+  printf '#!/usr/bin/env bash\nexec rust-script %q "$@"\n' "$target" > "$tmp"
+  chmod 700 "$tmp"
+  mv -f "$tmp" "$launcher"
 }
 
 install_launcher pc-cli.rs pc-cli
