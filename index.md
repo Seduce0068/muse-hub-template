@@ -11,9 +11,9 @@ Muse に読ませるためのキュレーション用リポジトリ。DSH が�
 | パス | 内容 | 生成方法 |
 | --- | --- | --- |
 | `context.md` | 判断の前提 | 手書き |
-| `x-knowledge/records.jsonl` | 収集した X リンク 70 件（機械可読） | agy の分類 + 変換 |
-| `x-knowledge/rejected.jsonl` | 除外した 31 件 | 同上 |
-| `x-knowledge/tools.jsonl` | GitHub 33 件の一次情報（**正本**） | `gh api` |
+| `x-knowledge/records.jsonl` | 収集した X リンク（機械可読・Tier 0 テンプレートでは初期値 0 件） | agy の分類 + 変換 |
+| `x-knowledge/rejected.jsonl` | 除外レコード（Tier 0 テンプレートでは初期値 0 件） | 同上 |
+| `x-knowledge/tools.jsonl` | GitHub の一次情報（**正本**・Tier 0 テンプレートでは初期値 0 件） | `gh api` |
 | `x-knowledge/tool-candidates.md` | ツール候補の表 | `tools.jsonl` から自動生成 |
 | `scripts/render-tools.py` | 上の生成スクリプト | — |
 | `scripts/pc-cli.rs` / `scripts/remote-mcp.rs` | Rust 実装の CLI / MCP クライアント | — |
@@ -21,9 +21,10 @@ Muse に読ませるためのキュレーション用リポジトリ。DSH が�
 | `scripts/pc-cli-bootstrap` | ブートストラップ | — |
 | `scripts/validate.py` | 整合性検証（records/tools/index） | — |
 | `scripts/eval_aggregator.rs` | 評価集計 | — |
+| `scripts/cross-harness-merge.rs` | クロスハーネス結果マージ | — |
 | `skills/last30days/` | 外部スキル（手順書のみ。同梱物不足のため参照用） | 上流から取得 |
 | `tools/x-ingest/` | X 投稿の取り込みツール | — |
-| `.github/workflows/` | secret-scan / pr-harness-guard / validate | — |
+| `.github/workflows/` | `docs.yml`（検証・構文チェック） / `secret-scan.yml` | — |
 
 ## 分類の軸
 
@@ -37,15 +38,9 @@ Muse に読ませるためのキュレーション用リポジトリ。DSH が�
 | `verification_stage` | `none` / `post_fetched` / `api_verified` / `primary_verified` | 何を検証したか |
 | `action_status` | `triage` / `candidate` / `measuring` / `active` / `distilled` / `archived` | 導入の進行 |
 
-### 実測値
+### テンプレート初期状態
 
-| kind | 件数 |
-| --- | --- |
-| `pattern`（設計論） | 33 |
-| `evidence`（実践報告） | 11 |
-| `artifact`（単体ツール） | 12 |
-| `catalog`（まとめ記事） | 14 |
-| **除外**（`rejected.jsonl`） | 31 |
+この公開テンプレート（Tier 0）では個人環境由来の収集データを除外しており、`records.jsonl` / `tools.jsonl` / `rejected.jsonl` は空（0 件）の状態で配布されます。フォーク先で収集・分類を行うと `scripts/render-tools.py` により `x-knowledge/tool-candidates.md` が生成されます。
 
 ## 読み方
 

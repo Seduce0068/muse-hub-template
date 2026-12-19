@@ -16,12 +16,19 @@ concurrency:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+
+      - name: Check shell and Python syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/pc-cli-bootstrap
+          python3 -m py_compile scripts/validate.py scripts/render-tools.py scripts/pc-cli
 
       - name: Validate OKF bundle
         run: python3 scripts/validate.py

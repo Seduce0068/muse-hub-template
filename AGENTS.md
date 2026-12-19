@@ -15,7 +15,7 @@
 
 - `index.md` / `context.md` — curated entry index and shared multi-harness context
 - `scripts/` — validation (`validate.py`), rendering (`render-tools.py`), and
-  Rust/shell companion CLIs (`pc-cli.rs`, `remote-mcp.rs`, `eval_aggregator.rs`)
+  Rust/shell companion CLIs (`pc-cli.rs`, `remote-mcp.rs`, `eval_aggregator.rs`, `cross-harness-merge.rs`)
 - `skills/` — reusable agent skill definitions (`skills/last30days/`)
 - `tools/x-ingest/` — Rust ingestion utility and sample systemd units
 - `x-knowledge/` — JSONL schemas/stores (`records.jsonl`, `tools.jsonl`,
@@ -35,7 +35,7 @@ python3 scripts/render-tools.py --check
 
 ## CI Workflows
 
-- `.github/workflows/docs.yml` — runs `validate.py` and `render-tools.py --check`
+- `.github/workflows/docs.yml` — runs shell/Python syntax checks, `validate.py`, and `render-tools.py --check`
   on PRs and pushes to `main`.
 - `.github/workflows/secret-scan.yml` — runs pinned `betterleaks` commit scan on
   PRs and pushes to `main`.
