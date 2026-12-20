@@ -34,7 +34,9 @@ struct ServerSpec {
     extra_headers: Vec<(String, String)>,
 }
 
-const PRESETS: &[(&str, &str, Option<(&str, &str)>)] = &[
+type Preset = (&'static str, &'static str, Option<(&'static str, &'static str)>);
+
+const PRESETS: &[Preset] = &[
     (
         "tavily",
         "https://mcp.tavily.com/mcp/",
@@ -142,21 +144,43 @@ fn parse_mcp_body(raw: &str) -> Result<Value, String> {
         return serde_json::from_str(trimmed)
             .map_err(|e| format!("error: invalid JSON response: {e}"));
     }
-    // Parse SSE (`data: ...`) lines; return the last JSON-RPC object with result/error.
+    // Parse SSE (`data: ...`) events, joining multi-line data blocks per event
+    // and preferring the last JSON-RPC object containing `result` or `error`.
+    let mut last_rpc: Option<Value> = None;
     let mut last_json: Option<Value> = None;
+    let mut event_data: Vec<&str> = Vec::new();
+    let flush_event = |buf: &mut Vec<&str>,
+                       last_rpc: &mut Option<Value>,
+                       last_json: &mut Option<Value>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = buf.join("\n");
+        buf.clear();
+        let payload = joined.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            if val.get("result").is_some() || val.get("error").is_some() {
+                *last_rpc = Some(val.clone());
+            }
+            *last_json = Some(val);
+        }
+    };
     for line in trimmed.lines() {
-        let line = line.trim();
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush_event(&mut event_data, &mut last_rpc, &mut last_json);
+            continue;
+        }
         if let Some(data) = line.strip_prefix("data:") {
-            let payload = data.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                last_json = Some(val);
-            }
+            let chunk = data.strip_prefix(' ').unwrap_or(data);
+            event_data.push(chunk);
         }
     }
-    last_json.ok_or_else(|| {
+    flush_event(&mut event_data, &mut last_rpc, &mut last_json);
+    last_rpc.or(last_json).ok_or_else(|| {
         let preview: String = trimmed.chars().take(240).collect();
         format!("error: could not parse MCP response: {preview}")
     })
@@ -213,6 +237,15 @@ fn post_rpc(
         .write_all(config.as_bytes())
         .map_err(|e| format!("error: failed to write curl config: {e}"))?;
 
+    for (path, label) in [(&hdr_path, "response headers"), (&body_path, "response body")] {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("error: failed to create {label} file: {e}"))?;
+    }
+
     let max_filesize = MAX_BODY_BYTES.to_string();
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -221,6 +254,8 @@ fn post_rpc(
         "--proto",
         "=https",
         "--tlsv1.2",
+        "--connect-timeout",
+        "15",
         "--max-time",
         "30",
         "--max-filesize",
@@ -290,9 +325,7 @@ fn init_session(spec: &ServerSpec) -> Result<Option<String>, String> {
     if let Some(err) = res.json.get("error") {
         return Err(format!("error (initialize): {err}"));
     }
-    if res.status == 0 {
-        return Err("error: invalid HTTP status on initialize".to_string());
-    }
+    let _ = res.status;
     let sid = res.session_id;
     // Best-effort initialized notification; some stateless servers ignore or return 202/204.
     let notif = json!({
@@ -477,5 +510,53 @@ fn main() -> ExitCode {
             eprintln!("{msg}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_server_validates_presets_and_https_urls() {
+        let tavily = resolve_server("tavily").unwrap();
+        assert_eq!(tavily.url, "https://mcp.tavily.com/mcp/");
+        assert_eq!(tavily.extra_headers.len(), 1);
+
+        let custom = resolve_server("https://example.com/mcp").unwrap();
+        assert_eq!(custom.url, "https://example.com/mcp");
+
+        assert!(resolve_server("http://example.com/mcp").is_err());
+        assert!(resolve_server("https://user:pass@example.com/mcp").is_err());
+        assert!(resolve_server("https://example.com/mcp\nInjected").is_err());
+        assert!(resolve_server("unknown-preset").is_err());
+    }
+
+    #[test]
+    fn parse_mcp_body_handles_multiline_sse_and_trailing_notifications() {
+        let sse = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\n",
+            "data: \"id\":2,\"result\":{\"tools\":[]}}\n",
+            "\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "\n",
+        );
+        let parsed = parse_mcp_body(sse).expect("should parse SSE");
+        assert!(parsed.get("result").is_some());
+        assert_eq!(parsed["id"], 2);
+
+        let bom_json = "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+        assert!(parse_mcp_body(bom_json).unwrap().get("result").is_some());
+    }
+
+    #[test]
+    fn extract_session_id_is_case_insensitive_and_rejects_controls() {
+        let headers = "HTTP/2 200\r\nMcp-Session-Id: sess-abc-123\r\ncontent-type: text/event-stream\r\n";
+        assert_eq!(extract_session_id(headers).as_deref(), Some("sess-abc-123"));
+
+        let bad = "mcp-session-id: bad\x07value\r\n";
+        assert!(extract_session_id(bad).is_none());
     }
 }

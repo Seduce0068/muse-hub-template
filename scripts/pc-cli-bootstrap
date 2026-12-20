@@ -56,14 +56,13 @@ command -v rust-script >/dev/null 2>&1 || { echo "pc-cli-bootstrap: rust-script 
 install_launcher() { # $1 = repo file name, $2 = command name
   local source="scripts/$1"
   local target="$CARGO_HOME/bin/$1"
-  local launcher="$CARGO_HOME/bin/$2"
-  local tmp
   fetch_script "$source" "$target"
   chmod 600 "$target"
-  tmp="$(umask 077 && mktemp "${launcher}.tmp.XXXXXX")"
-  printf '#!/usr/bin/env bash\nexec rust-script %q "$@"\n' "$target" > "$tmp"
-  chmod 700 "$tmp"
-  mv -f "$tmp" "$launcher"
+  local launcher_tmp
+  launcher_tmp="$(mktemp "$CARGO_HOME/bin/${2}.tmp.XXXXXX")"
+  printf '#!/usr/bin/env bash\nexec rust-script "%s" "$@"\n' "$target" > "$launcher_tmp"
+  chmod 700 "$launcher_tmp"
+  mv -f "$launcher_tmp" "$CARGO_HOME/bin/$2"
 }
 
 install_launcher pc-cli.rs pc-cli
@@ -71,7 +70,7 @@ install_launcher remote-mcp.rs remote-mcp
 
 # Token supply: prefer the VM secret env at runtime; only materialise the
 # env file (0600) when the env value is present. Never echo the value.
-if [ -n "${PC_CLI_TOKEN:-}" ] && [ ! -f "$HOME/.config/cloudflare/pc-bridge-cli.env" ]; then
+if [ -n "${PC_CLI_TOKEN:-}" ] && [ ! -e "$HOME/.config/cloudflare/pc-bridge-cli.env" ] && [ ! -L "$HOME/.config/cloudflare/pc-bridge-cli.env" ]; then
   (umask 077; printf 'CLI_TOKEN=%s\n' "$PC_CLI_TOKEN" > "$HOME/.config/cloudflare/pc-bridge-cli.env")
   chmod 600 "$HOME/.config/cloudflare/pc-bridge-cli.env"
 fi

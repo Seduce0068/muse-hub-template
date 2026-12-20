@@ -25,13 +25,14 @@ use serde_json::{Value, json};
 use std::env;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const DEFAULT_BASE_URL: &str = "https://pc-gw.example.invalid";
 const USER_AGENT: &str = "pc-cli/1.1";
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 64 * 1024;
 
 struct TempDirGuard(PathBuf);
 
@@ -319,14 +320,30 @@ fn token_cache_path() -> PathBuf {
     base.join(format!("pc-cli-oauth-{safe_user}.json"))
 }
 
-fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<String> {
-    let path = token_cache_path();
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() {
+fn read_cached_m2m_token_at(
+    path: &Path,
+    base_url: &str,
+    client_id: &str,
+    kid: &str,
+    now: u64,
+) -> Option<String> {
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if !lmeta.file_type().is_file() || (lmeta.mode() & 0o077) != 0 {
         return None;
     }
-    let raw = fs::read_to_string(&path).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || (fmeta.mode() & 0o077) != 0 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CACHE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let doc: Value = serde_json::from_slice(&buf).ok()?;
     if doc["base_url"].as_str()? != base_url
         || doc["client_id"].as_str()? != client_id
         || doc["kid"].as_str()? != kid
@@ -334,7 +351,7 @@ fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<S
         return None;
     }
     let exp = doc["exp"].as_u64()?;
-    if now_secs().saturating_add(60) >= exp {
+    if now.saturating_add(60) >= exp {
         return None;
     }
     doc["access_token"]
@@ -343,8 +360,18 @@ fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<S
         .map(String::from)
 }
 
-fn write_cached_m2m_token(base_url: &str, client_id: &str, kid: &str, token: &str, exp: u64) {
-    let path = token_cache_path();
+fn read_cached_m2m_token(base_url: &str, client_id: &str, kid: &str) -> Option<String> {
+    read_cached_m2m_token_at(&token_cache_path(), base_url, client_id, kid, now_secs())
+}
+
+fn write_cached_m2m_token_at(
+    path: &Path,
+    base_url: &str,
+    client_id: &str,
+    kid: &str,
+    token: &str,
+    exp: u64,
+) {
     let body = json!({
         "base_url": base_url,
         "client_id": client_id,
@@ -355,20 +382,36 @@ fn write_cached_m2m_token(base_url: &str, client_id: &str, kid: &str, token: &st
     let Some(parent) = path.parent() else {
         return;
     };
-    let tmp = parent.join(format!(
-        ".pc-cli-oauth-{}-{}.tmp",
-        std::process::id(),
-        monotonic_nanos()
-    ));
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(body.to_string().as_bytes()));
-    if written.is_err() || fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&tmp);
+    let pid = std::process::id();
+    let nanos = monotonic_nanos();
+    for attempt in 0..8u32 {
+        let tmp = parent.join(format!(".pc-cli-oauth-{pid}-{nanos}-{attempt}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if f.write_all(body.to_string().as_bytes()).is_err()
+                    || fs::rename(&tmp, path).is_err()
+                {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
     }
+}
+
+fn write_cached_m2m_token(base_url: &str, client_id: &str, kid: &str, token: &str, exp: u64) {
+    write_cached_m2m_token_at(&token_cache_path(), base_url, client_id, kid, token, exp);
+}
+
+fn invalidate_cached_m2m_token() {
+    let _ = fs::remove_file(token_cache_path());
 }
 
 fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, u64), String> {
@@ -408,7 +451,7 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
 
     let max_filesize = MAX_RESPONSE_BYTES.to_string();
     let mut child = Command::new("curl")
-        .args(["-q", "-sS", "--max-time", "30", "--max-filesize", &max_filesize])
+        .args(["-q", "-sS", "--connect-timeout", "15", "--max-time", "30", "--max-filesize", &max_filesize])
         .args(curl_proto_args(&token_url))
         .arg("-K")
         .arg(&cfg_path)
@@ -500,34 +543,63 @@ fn resolve_m2m_key_path() -> Option<PathBuf> {
     if let Some(val) = read_m2m_setting("PC_CLI_M2M_KEY_FILE") {
         return Some(PathBuf::from(val));
     }
-    for def in [default_m2m_key_file(), alt_m2m_key_file()] {
-        if def.is_file() {
-            return Some(def);
-        }
-    }
-    None
+    [default_m2m_key_file(), alt_m2m_key_file()].into_iter().find(|def| def.is_file())
 }
 
-fn resolve_token(base_url: &str) -> Result<String, String> {
+struct M2mContext {
+    base_url: String,
+    client_id: String,
+    kid: String,
+    key_path: PathBuf,
+}
+
+struct ResolvedAuth {
+    token: String,
+    /// Present only when `token` was served from the local M2M cache and can be
+    /// refreshed once on HTTP 401.
+    cached_m2m: Option<M2mContext>,
+}
+
+fn mint_m2m_token(ctx: &M2mContext) -> Result<String, String> {
+    let assertion = sign_es256_jwt(&ctx.key_path, &ctx.kid, &ctx.client_id, &ctx.base_url)?;
+    let (access_token, exp) = exchange_private_key_jwt(&ctx.base_url, &assertion)?;
+    write_cached_m2m_token(&ctx.base_url, &ctx.client_id, &ctx.kid, &access_token, exp);
+    Ok(access_token)
+}
+
+fn resolve_token(base_url: &str) -> Result<ResolvedAuth, String> {
     if let Some(key_path) = resolve_m2m_key_path() {
         let client_id = read_m2m_setting("PC_CLI_M2M_CLIENT_ID")
             .unwrap_or_else(|| "pc-cli-vm".to_string());
         let kid = read_m2m_setting("PC_CLI_M2M_KID")
             .unwrap_or_else(|| "vm-1".to_string());
-        if let Some(cached) = read_cached_m2m_token(base_url, &client_id, &kid) {
-            return Ok(cached);
+        let ctx = M2mContext {
+            base_url: base_url.to_string(),
+            client_id,
+            kid,
+            key_path,
+        };
+        if let Some(cached) = read_cached_m2m_token(&ctx.base_url, &ctx.client_id, &ctx.kid) {
+            return Ok(ResolvedAuth {
+                token: cached,
+                cached_m2m: Some(ctx),
+            });
         }
-        let assertion = sign_es256_jwt(&key_path, &kid, &client_id, base_url)?;
-        let (access_token, exp) = exchange_private_key_jwt(base_url, &assertion)?;
-        write_cached_m2m_token(base_url, &client_id, &kid, &access_token, exp);
-        return Ok(access_token);
+        let access_token = mint_m2m_token(&ctx)?;
+        return Ok(ResolvedAuth {
+            token: access_token,
+            cached_m2m: None,
+        });
     }
 
     if let Ok(token) = env::var("PC_CLI_TOKEN") {
         let token = token.trim();
         if !token.is_empty() {
             validate_no_control_chars("PC_CLI_TOKEN", token)?;
-            return Ok(token.to_string());
+            return Ok(ResolvedAuth {
+                token: token.to_string(),
+                cached_m2m: None,
+            });
         }
     }
     if let Ok(text) = fs::read_to_string(env_file()) {
@@ -540,7 +612,10 @@ fn resolve_token(base_url: &str) -> Result<String, String> {
                 let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
                 if !value.is_empty() {
                     validate_no_control_chars("CLI_TOKEN", value)?;
-                    return Ok(value.to_string());
+                    return Ok(ResolvedAuth {
+                        token: value.to_string(),
+                        cached_m2m: None,
+                    });
                 }
             }
         }
@@ -605,7 +680,7 @@ fn http_json(
 
     let max_filesize = MAX_RESPONSE_BYTES.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-sS", "--max-time", "110", "--max-filesize", &max_filesize])
+    cmd.args(["-q", "-sS", "--connect-timeout", "15", "--max-time", "110", "--max-filesize", &max_filesize])
         .args(curl_proto_args(url))
         .arg("-K")
         .arg(&cfg_path)
@@ -658,6 +733,23 @@ fn http_json(
     Ok(Response { code, body })
 }
 
+fn http_json_with_auth(
+    method: &str,
+    url: &str,
+    auth: &ResolvedAuth,
+    payload: Option<&Value>,
+) -> Result<Response, String> {
+    let response = http_json(method, url, &auth.token, payload)?;
+    if response.code == 401
+        && let Some(ctx) = &auth.cached_m2m
+    {
+        invalidate_cached_m2m_token();
+        let fresh_token = mint_m2m_token(ctx)?;
+        return http_json(method, url, &fresh_token, payload);
+    }
+    Ok(response)
+}
+
 fn percent_encode(tool: &str) -> String {
     let mut out = String::new();
     for byte in tool.bytes() {
@@ -671,15 +763,38 @@ fn percent_encode(tool: &str) -> String {
 }
 
 enum Cmd {
+    Help,
     Tools,
     Tool(String, Value),
     Call(String, Value),
 }
 
+fn usage() {
+    eprintln!(
+        "Usage:
+  pc-cli [--json] tools
+  pc-cli [--json] status | phone-status
+  pc-cli [--json] phone-files [Download|Documents]
+  pc-cli [--json] phone-notify <title> <body>
+  pc-cli [--json] notify <title> <body>
+  pc-cli [--json] ls [path]
+  pc-cli [--json] read <path>
+  pc-cli [--json] git-status <repo_path>
+  pc-cli [--json] git-diff <repo_path>
+  pc-cli [--json] ask <prompt>
+  pc-cli [--json] hub-state [1..=100]
+  pc-cli [--json] hub-search <query> [1..=20]
+  pc-cli [--json] call <tool> ['<json_args>']"
+    );
+}
+
 fn parse_args(args: &[String]) -> Result<Cmd, String> {
     let Some(command) = args.first().map(String::as_str) else {
-        return Err("error: a subcommand is required".to_string());
+        return Err("error: a subcommand is required (use --help for usage)".to_string());
     };
+    if matches!(command, "-h" | "--help") {
+        return Ok(Cmd::Help);
+    }
     let rest = &args[1..];
     let need = |n: usize| -> Result<(), String> {
         if rest.len() < n {
@@ -791,6 +906,10 @@ fn main() -> std::process::ExitCode {
         }
     }
     let cmd = match parse_args(&args) {
+        Ok(Cmd::Help) => {
+            usage();
+            return std::process::ExitCode::SUCCESS;
+        }
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("{err}");
@@ -805,8 +924,8 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let token = match resolve_token(&base_url) {
-        Ok(token) => token,
+    let auth = match resolve_token(&base_url) {
+        Ok(auth) => auth,
         Err(err) => {
             eprintln!("{err}");
             return std::process::ExitCode::from(2);
@@ -814,7 +933,7 @@ fn main() -> std::process::ExitCode {
     };
 
     if let Cmd::Tools = cmd {
-        return match http_json("GET", &format!("{base_url}/cli/tools"), &token, None) {
+        return match http_json_with_auth("GET", &format!("{base_url}/cli/tools"), &auth, None) {
             Ok(response) if response.code == 200 => {
                 if as_json {
                     println!("{}", pretty(&response.body));
@@ -854,9 +973,9 @@ fn main() -> std::process::ExitCode {
             format!("{base_url}/cli/call"),
             json!({"name": name, "arguments": arguments}),
         ),
-        Cmd::Tools => unreachable!(),
+        Cmd::Help | Cmd::Tools => unreachable!(),
     };
-    let response = match http_json("POST", &url, &token, Some(&payload)) {
+    let response = match http_json_with_auth("POST", &url, &auth, Some(&payload)) {
         Ok(response) => response,
         Err(err) => {
             eprintln!("{err}");
@@ -883,5 +1002,84 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn validate_base_url_enforces_https_or_loopback() {
+        assert_eq!(
+            validate_base_url("https://pc-gw.example.invalid/").unwrap(),
+            "https://pc-gw.example.invalid"
+        );
+        assert_eq!(
+            validate_base_url("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            validate_base_url("http://[::1]:8787").unwrap(),
+            "http://[::1]:8787"
+        );
+        assert!(validate_base_url("http://example.com").is_err());
+        assert!(validate_base_url("https://user:pass@example.com").is_err());
+        assert!(validate_base_url("https://example.com/a\nb").is_err());
+        assert!(validate_base_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn read_cached_m2m_token_rejects_permissive_or_expired_files() {
+        let dir = create_private_temp_dir("pc-cli-test").unwrap();
+        let cache = dir.0.join("cache.json");
+        write_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid1", "tok123", 10_000);
+
+        // Valid 0600 cache well before expiry
+        assert_eq!(
+            read_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid1", 9_000).as_deref(),
+            Some("tok123")
+        );
+        // Within 60s expiry skew window -> miss
+        assert!(
+            read_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid1", 9_940).is_none()
+        );
+        // Mismatched kid -> miss
+        assert!(
+            read_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid2", 9_000).is_none()
+        );
+
+        // Permissive mode (0644) -> fail-closed reject
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            read_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid1", 9_000).is_none()
+        );
+    }
+
+    #[test]
+    fn der_ecdsa_to_p1363_handles_leading_zero_and_rejects_malformed() {
+        // Minimal valid DER SEQUENCE with r = 0x00 || 32 bytes, s = 1 byte
+        let mut der = vec![0x30, 38, 0x02, 33, 0x00];
+        der.extend_from_slice(&[0xab; 32]);
+        der.extend_from_slice(&[0x02, 1, 0x07]);
+        let raw = der_ecdsa_to_p1363(&der).expect("valid DER");
+        assert_eq!(&raw[..32], &[0xab; 32]);
+        assert_eq!(raw[63], 0x07);
+        assert!(raw[32..63].iter().all(|&b| b == 0));
+
+        assert!(der_ecdsa_to_p1363(&[0x31, 0x00]).is_err());
+        assert!(der_ecdsa_to_p1363(&[0x30, 0x10, 0x02]).is_err());
+    }
+
+    #[test]
+    fn parse_args_handles_help_and_bounds() {
+        assert!(matches!(parse_args(&["--help".into()]), Ok(Cmd::Help)));
+        assert!(matches!(parse_args(&["-h".into()]), Ok(Cmd::Help)));
+        assert!(parse_args(&["hub-state".into(), "0".into()]).is_err());
+        assert!(parse_args(&["hub-state".into(), "101".into()]).is_err());
+        assert!(parse_args(&["hub-state".into(), "10".into()]).is_ok());
+        assert!(parse_args(&["hub-search".into(), "q".into(), "21".into()]).is_err());
+        assert!(parse_args(&["call".into(), "pc.status".into(), "[]".into()]).is_err());
     }
 }

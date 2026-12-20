@@ -13,4 +13,4 @@ StandardOutput=journal
 StandardError=journal
 TimeoutStartSec=900
 NoNewPrivileges=yes
-UMask=0077
+PrivateTmp=yes

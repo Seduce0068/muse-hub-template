@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -125,9 +125,22 @@ fn run(enable_triage: bool) -> Result<Report, String> {
 
     if !appended.is_empty() {
         let mut f = fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&records_path)
             .map_err(|e| format!("open records: {e}"))?;
+        let needs_leading_newline = match f.metadata() {
+            Ok(meta) if meta.len() > 0 => {
+                let mut last = [0u8; 1];
+                f.seek(SeekFrom::End(-1)).is_ok()
+                    && f.read_exact(&mut last).is_ok()
+                    && last[0] != b'\n'
+            }
+            _ => false,
+        };
+        if needs_leading_newline {
+            writeln!(f).map_err(|e| format!("append newline: {e}"))?;
+        }
         for line in &appended {
             writeln!(f, "{line}").map_err(|e| format!("append: {e}"))?;
         }
@@ -267,7 +280,9 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
         .output()
         .map_err(|e| format!("gh issue view: {e}"))?;
     if !out.status.success() {
-        return Err("gh issue view failed".into());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first_line = stderr.lines().next().unwrap_or("unknown error").trim();
+        return Err(format!("gh issue view failed: {first_line}"));
     }
     let body = String::from_utf8_lossy(&out.stdout);
     Ok(extract_x_urls(&body))
@@ -291,28 +306,35 @@ fn first_number_field(json: &str, key: &str) -> Option<String> {
 
 fn extract_x_urls(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for token in text.split_whitespace() {
-        // JSON 本文では `"body":"https://..."` のように前置きが付く。
-        // 先頭一致ではなく、URL の開始位置を探して切り出す。
-        let start = token
-            .find("https://x.com/")
-            .or_else(|| token.find("https://twitter.com/"));
-        let Some(start) = start else { continue };
-        let candidate = &token[start..];
-        // 終端は区切り文字だけ。`.` は x.com のドットを壊すので含めない。
+    let mut rest = text;
+    while !rest.is_empty() {
+        // JSON 本文では `"body":"https://...\nhttps://..."` のように複数 URL が
+        // 空白なしで連なるため、文字列全体から全出現を前方スキャンする。
+        let next_pos = [
+            rest.find("https://x.com/"),
+            rest.find("https://twitter.com/"),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let Some(start) = next_pos else { break };
+        let candidate = &rest[start..];
+        // 終端は区切り文字と JSON エスケープ開始 (`\`)。`.` は x.com のドットを壊すので含めない。
         let end = candidate
             .find(|c: char| {
                 matches!(
                     c,
-                    '"' | '\'' | ',' | '(' | ')' | '[' | ']' | '<' | '>' | '。' | '、'
+                    '"' | '\'' | '\\' | ',' | '(' | ')' | '[' | ']' | '<' | '>' | '。' | '、'
                 ) || c.is_whitespace()
+                    || c.is_control()
             })
             .unwrap_or(candidate.len());
         // 末尾に残る句読点だけ落とす。
         let url = candidate[..end].trim_end_matches(['.', ',', ';', ':']);
-        if url.contains("/status/") {
+        if extract_tweet_id(url).is_some() {
             out.push(url.to_string());
         }
+        rest = &candidate[end.max(1)..];
     }
     out.sort();
     out.dedup();
@@ -344,17 +366,29 @@ fn percent_encode_query_value(input: &str) -> String {
 
 /// X 公式 oEmbed API (`https://publish.x.com/oembed`) で投稿本文を取る。
 /// 非公式プロキシやスクレイピングは使用しない。
-fn fetch_tweet(url: &str) -> Result<String, String> {
+fn canonical_tweet_url(url: &str) -> Result<String, String> {
     let Some(tweet_id) = extract_tweet_id(url) else {
         return Err("no tweet id".into());
     };
-    let user = url
-        .trim_start_matches("https://x.com/")
-        .trim_start_matches("https://twitter.com/")
-        .split('/')
-        .next()
-        .unwrap_or("i");
-    let canonical = format!("https://x.com/{user}/status/{tweet_id}");
+    let raw_user = url
+        .strip_prefix("https://x.com/")
+        .or_else(|| url.strip_prefix("https://twitter.com/"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    let user = if !raw_user.is_empty()
+        && raw_user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        raw_user
+    } else {
+        "i"
+    };
+    Ok(format!("https://x.com/{user}/status/{tweet_id}"))
+}
+
+fn fetch_tweet(url: &str) -> Result<String, String> {
+    let canonical = canonical_tweet_url(url)?;
     let encoded = percent_encode_query_value(&canonical);
     let api = format!("https://publish.x.com/oembed?url={encoded}&omit_script=true");
 
@@ -438,6 +472,10 @@ fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
             "--proto-redir",
             "=https",
             "--tlsv1.2",
+            "--connect-timeout",
+            "10",
+            "--max-redirs",
+            "5",
             "--max-time",
             &timeout_secs,
             "--max-filesize",
@@ -538,7 +576,7 @@ fn record_line_with_stage(
         .find(|&k| k == kind)
         .unwrap_or(DEFAULT_KIND);
     let safe_stage = match verification_stage {
-        "none" | "post_fetched" | "link_verified" | "hands_on" => verification_stage,
+        "none" | "post_fetched" | "api_verified" | "primary_verified" => verification_stage,
         _ => "none",
     };
     let truncated: String = text.chars().take(80).collect();
@@ -656,7 +694,8 @@ mod tests {
     #[test]
     fn extracts_x_urls_from_issue_json() {
         // gh issue view の実際の形。前置きがあっても拾えること。
-        let json = r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
+        let json =
+            r#"{"comments":[{"body":"https://x.com/kalipusitkk/status/2128768773981131181"}]}"#;
         let urls = extract_x_urls(json);
         assert_eq!(urls.len(), 1);
         assert_eq!(
@@ -722,7 +761,13 @@ mod tests {
 
     #[test]
     fn record_line_with_stage_records_failed_fetch_as_none() {
-        let line = record_line_with_stage("123", "https://x.com/a/status/123", "", DEFAULT_KIND, "none");
+        let line = record_line_with_stage(
+            "123",
+            "https://x.com/a/status/123",
+            "",
+            DEFAULT_KIND,
+            "none",
+        );
         assert_eq!(
             json_field(&line, "verification_stage").as_deref(),
             Some("none")
@@ -732,7 +777,10 @@ mod tests {
     #[test]
     fn format_unix_rfc3339_produces_portable_utc_timestamps() {
         assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00+00:00");
-        assert_eq!(format_unix_rfc3339(1_765_977_600), "2025-12-17T13:20:00+00:00");
+        assert_eq!(
+            format_unix_rfc3339(1_765_977_600),
+            "2025-12-17T13:20:00+00:00"
+        );
     }
 
     #[test]
@@ -751,13 +799,15 @@ mod tests {
 
     #[test]
     fn parses_gemini_decision_choice_with_confidence_threshold() {
-        let high = r#"{"answers":{"kind":{"choice":"artifact","confidence":0.91,"type":"choice"}}}"#;
+        let high =
+            r#"{"answers":{"kind":{"choice":"artifact","confidence":0.91,"type":"choice"}}}"#;
         assert_eq!(parse_decision_kind(high, 0.6), Some("artifact"));
 
         let low = r#"{"answers":{"kind":{"choice":"noise","confidence":0.42,"type":"choice"}}}"#;
         assert_eq!(parse_decision_kind(low, 0.6), None);
 
-        let unknown = r#"{"answers":{"kind":{"choice":"other","confidence":0.95,"type":"choice"}}}"#;
+        let unknown =
+            r#"{"answers":{"kind":{"choice":"other","confidence":0.95,"type":"choice"}}}"#;
         assert_eq!(parse_decision_kind(unknown, 0.6), None);
     }
 
@@ -798,5 +848,57 @@ mod tests {
         assert_eq!(ids.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_multiple_json_newline_separated_x_urls() {
+        let json = r#"{"comments":[{"body":"first https://x.com/alice/status/111\nhttps://twitter.com/bob/status/222\ntrailing text"}]}"#;
+        let urls = extract_x_urls(json);
+        assert_eq!(
+            urls,
+            vec![
+                "https://twitter.com/bob/status/222",
+                "https://x.com/alice/status/111",
+            ]
+        );
+    }
+
+    #[test]
+    fn canonical_tweet_url_sanitizes_invalid_handles() {
+        assert_eq!(
+            canonical_tweet_url("https://x.com/alice_1/status/12345").unwrap(),
+            "https://x.com/alice_1/status/12345"
+        );
+        assert_eq!(
+            canonical_tweet_url("https://x.com/..bad/status/12345").unwrap(),
+            "https://x.com/i/status/12345"
+        );
+        assert_eq!(
+            canonical_tweet_url("https://x.com//status/12345").unwrap(),
+            "https://x.com/i/status/12345"
+        );
+    }
+
+    #[test]
+    fn record_line_with_stage_matches_validate_schema() {
+        for stage in ["none", "post_fetched", "api_verified", "primary_verified"] {
+            let line =
+                record_line_with_stage("123", "https://x.com/a/status/123", "ok", "pattern", stage);
+            assert_eq!(
+                json_field(&line, "verification_stage").as_deref(),
+                Some(stage)
+            );
+        }
+        let invalid = record_line_with_stage(
+            "123",
+            "https://x.com/a/status/123",
+            "ok",
+            "pattern",
+            "hands_on",
+        );
+        assert_eq!(
+            json_field(&invalid, "verification_stage").as_deref(),
+            Some("none")
+        );
     }
 }
