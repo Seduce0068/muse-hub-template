@@ -4,7 +4,7 @@
 # either way; this script always installs the Rust toolchain (rustup,
 # minimal profile) and rust-script when missing, then fetches the
 # canonical Rust ports (scripts/pc-cli.rs and scripts/remote-mcp.rs) from
-# the public muse-hub repository into ~/.cargo/bin (a directory observed
+# the muse-hub repository into ~/.cargo/bin (a directory observed
 # to survive VM re-initialisation alongside ~/.config/gh) using the
 # existing `gh` login. The Python version (scripts/pc-cli) remains in the
 # repository as a reference implementation but is no longer used here.
