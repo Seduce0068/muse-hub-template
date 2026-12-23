@@ -1118,7 +1118,11 @@ mod tests {
 
     #[test]
     fn validates_repo_format() {
-        assert!(validate_repo("<owner>/muse-hub-template").is_ok());
+        assert!(validate_repo("Seduce0068/muse-hub-template").is_ok());
+        assert!(validate_repo("<owner>/muse-hub-template").is_err());
+        assert!(validate_repo("").is_err());
+        assert!(validate_repo("owner/").is_err());
+        assert!(validate_repo("own$er/muse-hub").is_err());
         assert!(validate_repo("-bad/repo").is_err());
         assert!(validate_repo("no-slash").is_err());
         assert!(validate_repo("a/b/c").is_err());
