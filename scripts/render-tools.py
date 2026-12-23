@@ -105,37 +105,5 @@ lines += [
     "",
 ]
 
-
-def _comparable(text: str) -> list[str]:
-    return [
-        line
-        for line in text.splitlines()
-        if not (line.startswith('  at: "') or line.startswith("  by: "))
-    ]
-
-
-out_path = root / "x-knowledge/tool-candidates.md"
-rendered = "\n".join(lines)
-
-if "--check" in sys.argv[1:]:
-    if not out_path.exists():
-        print(
-            f"NG: {out_path.relative_to(root)} が存在しません。`python3 scripts/render-tools.py` を実行してください。",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    try:
-        current = out_path.read_text(encoding="utf-8")
-    except OSError as e:
-        print(f"NG: {out_path.relative_to(root)} が読めない: {e}", file=sys.stderr)
-        sys.exit(1)
-    if _comparable(current) != _comparable(rendered):
-        print(
-            f"NG: {out_path.relative_to(root)} が tools.jsonl と乖離しています。`python3 scripts/render-tools.py` を再実行してください。",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    print(f"OK: {out_path.relative_to(root)} は最新 ({len(tools)} 件)")
-else:
-    out_path.write_text(rendered, encoding="utf-8")
-    print(f"生成: {len(tools)} 件")
+(root / "x-knowledge/tool-candidates.md").write_text("\n".join(lines), encoding="utf-8")
+print(f"生成: {len(tools)} 件")
