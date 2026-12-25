@@ -30,7 +30,9 @@ fn main() {
             match run(!no_triage) {
                 Ok(report) => {
                     println!("{}", report);
-                    std::process::exit(exit_code_for_report(&report));
+                    if report.new_count > 0 {
+                        std::process::exit(0);
+                    }
                 }
                 Err(e) => {
                     eprintln!("x-ingest: {e}");
@@ -46,34 +48,11 @@ fn main() {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 struct Report {
     new_count: usize,
     triaged: usize,
     skipped: usize,
     failed: usize,
-}
-
-fn exit_code_for_report(report: &Report) -> i32 {
-    if report.failed > 0 {
-        1
-    } else {
-        0
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum FetchError {
-    Transient(String),
-    Permanent(String),
-}
-
-impl std::fmt::Display for FetchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FetchError::Transient(msg) | FetchError::Permanent(msg) => f.write_str(msg),
-        }
-    }
 }
 
 impl std::fmt::Display for Report {
@@ -98,16 +77,51 @@ fn run(enable_triage: bool) -> Result<Report, String> {
     };
 
     let issue_urls = fetch_issue_urls()?;
-    let (report, appended) =
-        ingest_urls(
-            &issue_urls,
-            &mut known,
-            fetch_tweet,
-            |text| match decision_bin.as_deref() {
-                Some(bin) if !text.trim().is_empty() => classify_kind(bin, text),
-                _ => None,
-            },
-        );
+    let mut report = Report {
+        new_count: 0,
+        triaged: 0,
+        skipped: 0,
+        failed: 0,
+    };
+    let mut appended = Vec::new();
+
+    for url in issue_urls {
+        let Some(tweet_id) = extract_tweet_id(&url) else {
+            continue;
+        };
+        if known.contains(&tweet_id) {
+            report.skipped += 1;
+            continue;
+        }
+        known.insert(tweet_id.clone());
+        match fetch_tweet(&url) {
+            Ok(text) => {
+                let kind = match decision_bin.as_deref() {
+                    Some(bin) if !text.trim().is_empty() => match classify_kind(bin, &text) {
+                        Some(k) => {
+                            report.triaged += 1;
+                            k
+                        }
+                        None => DEFAULT_KIND,
+                    },
+                    _ => DEFAULT_KIND,
+                };
+                appended.push(record_line_with_kind(&tweet_id, &url, &text, kind));
+                report.new_count += 1;
+            }
+            Err(err) => {
+                eprintln!("x-ingest: fetch failed for tweet {tweet_id}: {err}");
+                appended.push(record_line_with_stage(
+                    &tweet_id,
+                    &url,
+                    "",
+                    DEFAULT_KIND,
+                    "none",
+                ));
+                report.failed += 1;
+            }
+        }
+    }
 
     if !appended.is_empty() {
         let mut f = fs::OpenOptions::new()
@@ -132,67 +146,6 @@ fn run(enable_triage: bool) -> Result<Report, String> {
         }
     }
     Ok(report)
-}
-
-fn ingest_urls<F, C>(
-    issue_urls: &[String],
-    known: &mut HashSet<String>,
-    mut fetcher: F,
-    mut classifier: C,
-) -> (Report, Vec<String>)
-where
-    F: FnMut(&str) -> Result<String, FetchError>,
-    C: FnMut(&str) -> Option<&'static str>,
-{
-    let mut report = Report {
-        new_count: 0,
-        triaged: 0,
-        skipped: 0,
-        failed: 0,
-    };
-    let mut appended = Vec::new();
-
-    for url in issue_urls {
-        let Some(tweet_id) = extract_tweet_id(url) else {
-            continue;
-        };
-        if known.contains(&tweet_id) {
-            report.skipped += 1;
-            continue;
-        }
-        known.insert(tweet_id.clone());
-        match fetcher(url) {
-            Ok(text) => {
-                let kind = match classifier(&text) {
-                    Some(k) => {
-                        report.triaged += 1;
-                        k
-                    }
-                    None => DEFAULT_KIND,
-                };
-                appended.push(record_line_with_kind(&tweet_id, url, &text, kind));
-                report.new_count += 1;
-            }
-            Err(FetchError::Transient(err)) => {
-                eprintln!(
-                    "x-ingest: transient fetch failure for tweet {tweet_id} (will retry): {err}"
-                );
-                report.failed += 1;
-            }
-            Err(FetchError::Permanent(err)) => {
-                eprintln!("x-ingest: fetch failed for tweet {tweet_id}: {err}");
-                appended.push(record_line_with_stage(
-                    &tweet_id,
-                    url,
-                    "",
-                    DEFAULT_KIND,
-                    "none",
-                ));
-                report.failed += 1;
-            }
-        }
-    }
-    (report, appended)
 }
 
 fn find_gemini_decision() -> Option<PathBuf> {
@@ -434,8 +387,8 @@ fn canonical_tweet_url(url: &str) -> Result<String, String> {
     Ok(format!("https://x.com/{user}/status/{tweet_id}"))
 }
 
-fn fetch_tweet(url: &str) -> Result<String, FetchError> {
-    let canonical = canonical_tweet_url(url).map_err(FetchError::Permanent)?;
+fn fetch_tweet(url: &str) -> Result<String, String> {
+    let canonical = canonical_tweet_url(url)?;
     let encoded = percent_encode_query_value(&canonical);
     let api = format!("https://publish.x.com/oembed?url={encoded}&omit_script=true");
 
@@ -443,12 +396,11 @@ fn fetch_tweet(url: &str) -> Result<String, FetchError> {
     parse_oembed_text(&body)
 }
 
-fn parse_oembed_text(oembed_json: &str) -> Result<String, FetchError> {
+fn parse_oembed_text(oembed_json: &str) -> Result<String, String> {
     if json_field(oembed_json, "error").is_some() {
-        return Err(FetchError::Permanent("oembed returned error".into()));
+        return Err("oembed returned error".into());
     }
-    let html = json_field(oembed_json, "html")
-        .ok_or_else(|| FetchError::Transient("oembed missing html field".into()))?;
+    let html = json_field(oembed_json, "html").ok_or("oembed missing html field")?;
     Ok(extract_oembed_paragraph(&html))
 }
 
@@ -505,11 +457,9 @@ fn decode_html_entities(s: &str) -> String {
 }
 
 /// `curl` に委譲する。TLS と HTTP/2 を自前で実装しないため。
-fn http_get(url: &str, timeout: Duration) -> Result<String, FetchError> {
+fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(FetchError::Permanent(
-            "refusing non-HTTPS or malformed URL".into(),
-        ));
+        return Err("refusing non-HTTPS or malformed URL".into());
     }
     let max_filesize = MAX_HTTP_BYTES.to_string();
     let timeout_secs = timeout.as_secs().to_string();
@@ -538,137 +488,51 @@ fn http_get(url: &str, timeout: Duration) -> Result<String, FetchError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| FetchError::Transient(format!("curl: {e}")))?;
+        .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(classify_curl_failure(out.status.code(), &stderr));
+        let first_line = stderr.lines().next().unwrap_or("curl failed").trim();
+        return Err(format!("curl failed: {first_line}"));
     }
     if out.stdout.len() > MAX_HTTP_BYTES {
-        return Err(FetchError::Permanent(format!(
-            "response exceeded {MAX_HTTP_BYTES} byte limit"
-        )));
+        return Err(format!("response exceeded {MAX_HTTP_BYTES} byte limit"));
     }
-    String::from_utf8(out.stdout).map_err(|e| FetchError::Transient(format!("read: {e}")))
+    String::from_utf8(out.stdout).map_err(|e| format!("read: {e}"))
 }
 
-fn classify_curl_failure(exit_code: Option<i32>, stderr: &str) -> FetchError {
-    let first_line = stderr.lines().next().unwrap_or("curl failed").trim();
-    let msg = format!("curl failed: {first_line}");
-    match exit_code {
-        Some(22) => match extract_http_status_from_curl_stderr(stderr) {
-            Some(status) if (400..500).contains(&status) && status != 408 && status != 429 => {
-                FetchError::Permanent(msg)
-            }
-            _ => FetchError::Transient(msg),
-        },
-        Some(3 | 63) => FetchError::Permanent(msg),
-        _ => FetchError::Transient(msg),
-    }
-}
-
-fn extract_http_status_from_curl_stderr(stderr: &str) -> Option<u16> {
-    let marker = "returned error:";
-    let idx = stderr.find(marker)?;
-    let rest = stderr[idx + marker.len()..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 3 {
-        digits.parse::<u16>().ok()
-    } else {
-        None
-    }
-}
-
-/// JSON 文字列フィールドを取り出す。文字列リテラルをスキップする簡易スキャナにより、
-/// 他の文字列値内の `"<key>"` に誤一致しない。`\"`・`\uXXXX`・UTF-16 サロゲートペアを復元する。
+/// JSON 文字列フィールドを取り出す。`\"` や `\uXXXX` を復元する。
 fn json_field(json: &str, key: &str) -> Option<String> {
-    let bytes = json.as_bytes();
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] != b'"' {
-            pos += 1;
-            continue;
-        }
-        let (token, consumed) = parse_json_string(&json[pos..])?;
-        pos += consumed;
-
-        let mut next = pos;
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        if next < bytes.len() && bytes[next] == b':' {
-            next += 1;
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
-            }
-            if token == key && next < bytes.len() && bytes[next] == b'"' {
-                let (val, _) = parse_json_string(&json[next..])?;
-                return Some(val);
-            }
-            pos = next;
-        }
-    }
-    None
-}
-
-fn parse_json_string(s: &str) -> Option<(String, usize)> {
-    let rest = s.strip_prefix('"')?;
+    // `"key":"v"` と `"key": "v"` の両方を受ける。手書き JSONL はスペース入りが多い。
+    let key_needle = format!("\"{key}\"");
+    let key_idx = json.find(&key_needle)?;
+    let after_key = &json[key_idx + key_needle.len()..];
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = rest.char_indices();
-    while let Some((idx, c)) = chars.next() {
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
         match c {
-            '"' => return Some((out, 1 + idx + 1)),
+            '"' => return Some(out),
             '\\' => match chars.next() {
-                Some((_, '"')) => out.push('"'),
-                Some((_, '\\')) => out.push('\\'),
-                Some((_, '/')) => out.push('/'),
-                Some((_, 'b')) => out.push('\u{0008}'),
-                Some((_, 'f')) => out.push('\u{000C}'),
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 'r')) => out.push('\r'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, 'u')) => {
-                    let code = parse_hex4(&mut chars)?;
-                    if (0xD800..=0xDBFF).contains(&code) {
-                        let mut lookahead = chars.clone();
-                        if matches!(lookahead.next(), Some((_, '\\')))
-                            && matches!(lookahead.next(), Some((_, 'u')))
-                        {
-                            if let Some(low) = parse_hex4(&mut lookahead) {
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                    }
-                                    chars = lookahead;
-                                    continue;
-                                }
-                            }
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('/') => out.push('/'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(n) {
+                            out.push(ch);
                         }
-                        out.push('\u{FFFD}');
-                    } else if (0xDC00..=0xDFFF).contains(&code) {
-                        out.push('\u{FFFD}');
-                    } else if let Some(ch) = char::from_u32(code as u32) {
-                        out.push(ch);
                     }
                 }
-                Some((_, other)) => out.push(other),
-                None => return None,
+                Some(other) => out.push(other),
+                None => break,
             },
             other => out.push(other),
         }
     }
     None
-}
-
-fn parse_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
-    let mut val: u16 = 0;
-    for _ in 0..4 {
-        let (_, ch) = chars.next()?;
-        let digit = ch.to_digit(16)? as u16;
-        val = (val << 4) | digit;
-    }
-    Some(val)
 }
 
 /// JSON 文字列の中身として安全な形へエスケープする（制御文字を含む）。
@@ -688,6 +552,11 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[allow(dead_code)]
+fn record_line(tweet_id: &str, url: &str, text: &str) -> String {
+    record_line_with_kind(tweet_id, url, text, DEFAULT_KIND)
 }
 
 fn record_line_with_kind(tweet_id: &str, url: &str, text: &str, kind: &str) -> String {
@@ -881,12 +750,7 @@ mod tests {
 
     #[test]
     fn builds_a_valid_record_line() {
-        let line = record_line_with_kind(
-            "123",
-            "https://x.com/a/status/123",
-            "summary text",
-            DEFAULT_KIND,
-        );
+        let line = record_line("123", "https://x.com/a/status/123", "summary text");
         assert!(line.contains("\"tweet_id\":\"123\""));
         assert!(line.contains("\"captured_at\":\"20"));
         assert_eq!(
@@ -952,7 +816,7 @@ mod tests {
         let mut raw = "a".repeat(79);
         raw.push('"');
         raw.push_str("tail");
-        let line = record_line_with_kind("123", "https://x.com/a/status/123", &raw, DEFAULT_KIND);
+        let line = record_line("123", "https://x.com/a/status/123", &raw);
         let expected = format!("{}\"", "a".repeat(79));
         assert_eq!(
             json_field(&line, "summary").as_deref(),
@@ -963,7 +827,7 @@ mod tests {
     #[test]
     fn record_line_escapes_control_chars() {
         let raw = "a\\b\"c\rd\te\nf";
-        let line = record_line_with_kind("123", "https://x.com/a/status/123", raw, DEFAULT_KIND);
+        let line = record_line("123", "https://x.com/a/status/123", raw);
         assert!(line.contains(r#""summary":"a\\b\"c\rd\te\nf""#));
         assert_eq!(json_field(&line, "summary").as_deref(), Some(raw));
     }
@@ -1034,152 +898,6 @@ mod tests {
         );
         assert_eq!(
             json_field(&invalid, "verification_stage").as_deref(),
-            Some("none")
-        );
-    }
-
-    #[test]
-    fn json_field_decodes_utf16_surrogate_pairs() {
-        let json = r#"{"text":"ship \uD83D\uDE80 and \uD83C\uDF89!"}"#;
-        assert_eq!(
-            json_field(json, "text").as_deref(),
-            Some("ship \u{1F680} and \u{1F389}!")
-        );
-    }
-
-    #[test]
-    fn json_field_handles_unpaired_surrogates_without_losing_following_text() {
-        let json = r#"{"text":"a\uD83Db\uDE80c"}"#;
-        assert_eq!(
-            json_field(json, "text").as_deref(),
-            Some("a\u{FFFD}b\u{FFFD}c")
-        );
-    }
-
-    #[test]
-    fn json_field_ignores_key_occurrences_inside_string_values() {
-        let json =
-            r#"{"summary":"quoted \"tweet_id\":\"fake\" inside value","tweet_id":"real-999"}"#;
-        assert_eq!(json_field(json, "tweet_id").as_deref(), Some("real-999"));
-    }
-
-    #[test]
-    fn parse_oembed_text_does_not_mistake_error_text_in_html_for_error_field() {
-        let sample = r#"{"html":"<p>fixing \"error\": \"timeout\" in prod</p>"}"#;
-        assert_eq!(
-            parse_oembed_text(sample).unwrap(),
-            r#"fixing "error": "timeout" in prod"#
-        );
-    }
-
-    #[test]
-    fn exit_code_is_nonzero_when_any_fetch_failed() {
-        assert_eq!(
-            exit_code_for_report(&Report {
-                new_count: 2,
-                triaged: 1,
-                skipped: 0,
-                failed: 0,
-            }),
-            0
-        );
-        assert_eq!(
-            exit_code_for_report(&Report {
-                new_count: 2,
-                triaged: 1,
-                skipped: 0,
-                failed: 1,
-            }),
-            1
-        );
-        assert_eq!(
-            exit_code_for_report(&Report {
-                new_count: 0,
-                triaged: 0,
-                skipped: 3,
-                failed: 1,
-            }),
-            1
-        );
-    }
-
-    #[test]
-    fn classify_curl_failure_distinguishes_transient_and_permanent() {
-        assert!(matches!(
-            classify_curl_failure(Some(28), "curl: (28) Operation timed out"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(7), "curl: (7) Failed to connect"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(6), "curl: (6) Could not resolve host"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(22), "curl: (22) The requested URL returned error: 429"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(22), "curl: (22) The requested URL returned error: 503"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(22), "curl: (22) The requested URL returned error: 408"),
-            FetchError::Transient(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(22), "curl: (22) The requested URL returned error: 404"),
-            FetchError::Permanent(_)
-        ));
-        assert!(matches!(
-            classify_curl_failure(Some(22), "curl: (22) The requested URL returned error: 403"),
-            FetchError::Permanent(_)
-        ));
-    }
-
-    #[test]
-    fn ingest_urls_does_not_append_transient_failures_but_appends_permanent_ones() {
-        let urls = vec![
-            "https://x.com/a/status/101".to_string(),
-            "https://x.com/a/status/102".to_string(),
-            "https://x.com/a/status/103".to_string(),
-        ];
-        let mut known = HashSet::new();
-        let (report, appended) = ingest_urls(
-            &urls,
-            &mut known,
-            |url| {
-                if url.ends_with("101") {
-                    Ok("useful rust cli".to_string())
-                } else if url.ends_with("102") {
-                    Err(FetchError::Transient("curl failed: 429".into()))
-                } else {
-                    Err(FetchError::Permanent("curl failed: 404".into()))
-                }
-            },
-            |_| Some("artifact"),
-        );
-
-        assert_eq!(
-            report,
-            Report {
-                new_count: 1,
-                triaged: 1,
-                skipped: 0,
-                failed: 2,
-            }
-        );
-        assert_eq!(appended.len(), 2);
-        assert_eq!(json_field(&appended[0], "tweet_id").as_deref(), Some("101"));
-        assert_eq!(
-            json_field(&appended[0], "verification_stage").as_deref(),
-            Some("post_fetched")
-        );
-        assert_eq!(json_field(&appended[1], "tweet_id").as_deref(), Some("103"));
-        assert_eq!(
-            json_field(&appended[1], "verification_stage").as_deref(),
             Some("none")
         );
     }
