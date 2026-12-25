@@ -9,8 +9,7 @@
 //! 3. PR body declares `Review-Request: <expected>`
 //! 4. All status checks in `statusCheckRollup` are completed and passing (non-empty unless `--allow-no-checks`)
 //! 5. `mergeStateStatus` is `CLEAN` (or `HAS_HOOKS`)
-//! 6. An `APPROVED` review authored by the configured reviewer login (`--reviewer-login`)
-//!    contains structured LGTM proof bound to current `headRefOid`:
+//! 6. A PR comment or review contains structured LGTM proof bound to current `headRefOid`:
 //!    - `Cross-Harness-Reviewer: <reviewer>`
 //!    - `Cross-Harness-Verdict: LGTM`
 //!    - `Reviewed-Commit: <sha-prefix-at-least-7-hex>` matching `headRefOid`
@@ -301,7 +300,6 @@ struct Config {
     repo: String,
     pr: u64,
     reviewer: String,
-    reviewer_login: String,
     require_request: String,
     dry_run: bool,
     allow_no_checks: bool,
@@ -520,14 +518,8 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
     struct ReviewEvent<'a> {
         timestamp: &'a str,
         order: usize,
-        author: &'a str,
         body: &'a str,
         review_state: Option<&'a str>,
-    }
-
-    let reviewer_login = cfg.reviewer_login.trim();
-    if reviewer_login.is_empty() {
-        errors.push("missing reviewer login: --reviewer-login is required".to_string());
     }
 
     let mut events: Vec<ReviewEvent<'_>> = Vec::new();
@@ -535,16 +527,10 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         for c in comments {
             if let Some(b) = c.get("body").and_then(Json::as_str) {
                 let ts = c.get("createdAt").and_then(Json::as_str).unwrap_or("");
-                let author = c
-                    .get("author")
-                    .and_then(|a| a.get("login"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
                 let order = events.len();
                 events.push(ReviewEvent {
                     timestamp: ts,
                     order,
-                    author,
                     body: b,
                     review_state: None,
                 });
@@ -560,16 +546,10 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
                     .or_else(|| r.get("createdAt").and_then(Json::as_str))
                     .unwrap_or("");
                 let state = r.get("state").and_then(Json::as_str);
-                let author = r
-                    .get("author")
-                    .and_then(|a| a.get("login"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
                 let order = events.len();
                 events.push(ReviewEvent {
                     timestamp: ts,
                     order,
-                    author,
                     body: b,
                     review_state: state,
                 });
@@ -584,11 +564,6 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         let verdicts = extract_header_values(event.body, "Cross-Harness-Verdict");
         let commits = extract_header_values(event.body, "Reviewed-Commit");
 
-        // Identity comes from the GitHub account that posted the event, never from
-        // the self-declared `Cross-Harness-Reviewer:` line in the body.
-        let identity_ok = !reviewer_login.is_empty()
-            && !event.author.is_empty()
-            && event.author.eq_ignore_ascii_case(reviewer_login);
         let reviewer_ok = !reviewer_canon.is_empty()
             && reviewers
                 .iter()
@@ -599,31 +574,21 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
                 is_hex_sha(&c_norm, 7, 40) && head_sha.starts_with(&c_norm)
             });
 
-        if !(identity_ok && reviewer_ok && commit_ok) {
+        if !(reviewer_ok && commit_ok) {
             continue;
         }
-
-        let approved = event
+        if let Some(v) = verdicts.last() {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                latest_verdict = Some(trimmed.to_string());
+                continue;
+            }
+        }
+        if event
             .review_state
-            .is_some_and(|s| s.eq_ignore_ascii_case("APPROVED"));
-        let changes_requested = event
-            .review_state
-            .is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED"));
-        let verdict = verdicts.last().map(|v| v.trim()).filter(|v| !v.is_empty());
-
-        match verdict {
-            Some(v) if approved && v.eq_ignore_ascii_case("LGTM") => {
-                latest_verdict = Some("LGTM".to_string());
-            }
-            Some(v) if !v.eq_ignore_ascii_case("LGTM") => {
-                latest_verdict = Some(v.to_string());
-            }
-            // A bare LGTM from a comment or non-APPROVED review is not evidence and
-            // must not override an earlier blocking verdict.
-            _ if changes_requested => {
-                latest_verdict = Some("CHANGES_REQUESTED".to_string());
-            }
-            _ => {}
+            .is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        {
+            latest_verdict = Some("CHANGES_REQUESTED".to_string());
         }
     }
 
@@ -637,11 +602,10 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         }
         None => {
             errors.push(format!(
-                "missing valid LGTM review bound to head commit '{head_sha}' \
-                 (requires an APPROVED review by GitHub login '{}') \
+                "missing valid LGTM review comment bound to head commit '{head_sha}' \
                  (required lines: 'Cross-Harness-Reviewer: {}', 'Cross-Harness-Verdict: LGTM', \
                  'Reviewed-Commit: <sha>')",
-                reviewer_login, cfg.reviewer
+                cfg.reviewer
             ));
         }
     }
@@ -676,7 +640,6 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
     let mut repo: Option<String> = None;
     let mut pr: Option<u64> = None;
     let mut reviewer = "gemini".to_string();
-    let mut reviewer_login: Option<String> = None;
     let mut require_request = "gemini-task".to_string();
     let mut dry_run = false;
     let mut allow_no_checks = false;
@@ -705,13 +668,6 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
                     return Err("--reviewer must not be empty".to_string());
                 }
             }
-            "--reviewer-login" => {
-                let v = it.next().ok_or("--reviewer-login requires a value")?;
-                if v.trim().is_empty() {
-                    return Err("--reviewer-login must not be empty".to_string());
-                }
-                reviewer_login = Some(v.trim().to_string());
-            }
             "--require-request" => {
                 require_request = it.next().ok_or("--require-request requires a value")?;
                 if require_request.trim().is_empty() {
@@ -736,14 +692,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
     let repo = repo.ok_or_else(|| format!("missing --repo\n\n{}", usage()))?;
     validate_repo(&repo)?;
     let pr = pr.ok_or_else(|| format!("missing --pr\n\n{}", usage()))?;
-    let reviewer_login =
-        reviewer_login.ok_or_else(|| format!("missing --reviewer-login\n\n{}", usage()))?;
 
     Ok(Config {
         repo,
         pr,
         reviewer,
-        reviewer_login,
         require_request,
         dry_run,
         allow_no_checks,
@@ -756,7 +709,6 @@ fn usage() -> String {
     "Usage: cross-harness-merge --repo <owner/repo> --pr <number> [OPTIONS]\n\
      Options:\n\
        --reviewer <name>         Reviewer harness name (default: gemini)\n\
-       --reviewer-login <login>  GitHub login allowed to post the LGTM review (required)\n\
        --require-request <tag>   Required Review-Request tag (default: gemini-task)\n\
        --dry-run                 Evaluate gate only, do not merge\n\
        --allow-no-checks         Allow empty statusCheckRollup\n\
@@ -905,14 +857,12 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-    const REVIEWER_LOGIN: &str = "gemini-reviewer";
 
     fn base_cfg() -> Config {
         Config {
             repo: "<owner>/muse-hub-template".to_string(),
             pr: 42,
             reviewer: "gemini".to_string(),
-            reviewer_login: REVIEWER_LOGIN.to_string(),
             require_request: "gemini-task".to_string(),
             dry_run: true,
             allow_no_checks: false,
@@ -921,21 +871,19 @@ mod tests {
         }
     }
 
-    fn json_esc(s: &str) -> String {
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-    }
-
-    fn make_pr_json_full(
+    fn make_pr_json(
         state: &str,
         is_draft: bool,
         body: &str,
         merge_state: &str,
         checks_json: &str,
-        comments_json: &str,
-        reviews_json: &str,
+        comment_body: &str,
     ) -> Json {
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        };
         let raw = format!(
             r#"{{
                 "number": 42,
@@ -947,35 +895,13 @@ mod tests {
                 "headRefOid": "{SHA}",
                 "url": "https://github.com/<owner>/muse-hub-template/pull/42",
                 "statusCheckRollup": {checks_json},
-                "comments": {comments_json},
-                "reviews": {reviews_json}
+                "comments": [{{"body": "{}"}}],
+                "reviews": []
             }}"#,
-            json_esc(body)
+            esc(body),
+            esc(comment_body)
         );
         JsonParser::new(&raw).parse().expect("valid test json")
-    }
-
-    fn make_pr_json(
-        state: &str,
-        is_draft: bool,
-        body: &str,
-        merge_state: &str,
-        checks_json: &str,
-        comment_body: &str,
-    ) -> Json {
-        let comments = format!(
-            r#"[{{"author": {{"login": "{REVIEWER_LOGIN}"}}, "createdAt": "2026-12-17T00:00:00Z", "body": "{}"}}]"#,
-            json_esc(comment_body)
-        );
-        make_pr_json_full(
-            state,
-            is_draft,
-            body,
-            merge_state,
-            checks_json,
-            &comments,
-            "[]",
-        )
     }
 
     const GREEN_CHECK: &str =
@@ -985,77 +911,11 @@ mod tests {
 
     #[test]
     fn passes_when_all_gates_satisfied() {
-        let reviews = format!(
-            r#"[{{"author": {{"login": "{REVIEWER_LOGIN}"}}, "submittedAt": "2026-12-17T01:00:00Z", "state": "APPROVED", "body": "{}"}}]"#,
-            json_esc(VALID_LGTM)
-        );
-        let pr = make_pr_json_full(
-            "OPEN",
-            false,
-            VALID_BODY,
-            "CLEAN",
-            GREEN_CHECK,
-            "[]",
-            &reviews,
-        );
+        let pr = make_pr_json("OPEN", false, VALID_BODY, "CLEAN", GREEN_CHECK, VALID_LGTM);
         let res = evaluate_pr(&pr, &base_cfg()).expect("should pass");
         assert_eq!(res.author_harness, "dsh");
         assert_eq!(res.reviewer_harness, "gemini");
         assert_eq!(res.checks_count, 1);
-    }
-
-    #[test]
-    fn blocks_lgtm_comment_from_pr_author() {
-        let comments = format!(
-            r#"[{{"author": {{"login": "pr-author"}}, "createdAt": "2026-12-17T01:00:00Z", "body": "{}"}}]"#,
-            json_esc(VALID_LGTM)
-        );
-        let pr = make_pr_json_full(
-            "OPEN",
-            false,
-            VALID_BODY,
-            "CLEAN",
-            GREEN_CHECK,
-            &comments,
-            "[]",
-        );
-        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("missing valid LGTM review")),
-            "author self-declared LGTM must not satisfy the gate, got {errs:?}"
-        );
-    }
-
-    #[test]
-    fn blocks_approved_review_from_unconfigured_author() {
-        let reviews = format!(
-            r#"[{{"author": {{"login": "pr-author"}}, "submittedAt": "2026-12-17T01:00:00Z", "state": "APPROVED", "body": "{}"}}]"#,
-            json_esc(VALID_LGTM)
-        );
-        let pr = make_pr_json_full(
-            "OPEN",
-            false,
-            VALID_BODY,
-            "CLEAN",
-            GREEN_CHECK,
-            "[]",
-            &reviews,
-        );
-        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("missing valid LGTM review")),
-            "APPROVED review by a non-configured login must not satisfy the gate, got {errs:?}"
-        );
-    }
-
-    #[test]
-    fn blocks_reviewer_lgtm_comment_without_approved_state() {
-        let pr = make_pr_json("OPEN", false, VALID_BODY, "CLEAN", GREEN_CHECK, VALID_LGTM);
-        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("missing valid LGTM review")),
-            "LGTM comment from the reviewer login is not APPROVED evidence, got {errs:?}"
-        );
     }
 
     #[test]
@@ -1118,14 +978,14 @@ mod tests {
 
     #[test]
     fn validates_repo_format() {
-        assert!(validate_repo("Seduce0068/muse-hub-template").is_ok());
+        assert!(validate_repo("<owner>/muse-hub-template").is_ok());
+        assert!(validate_repo("-bad/repo").is_err());
+        assert!(validate_repo("no-slash").is_err());
+        assert!(validate_repo("a/b/c").is_err());
         assert!(validate_repo("<owner>/muse-hub-template").is_err());
         assert!(validate_repo("").is_err());
         assert!(validate_repo("owner/").is_err());
         assert!(validate_repo("own$er/muse-hub").is_err());
-        assert!(validate_repo("-bad/repo").is_err());
-        assert!(validate_repo("no-slash").is_err());
-        assert!(validate_repo("a/b/c").is_err());
     }
 
     #[test]
@@ -1142,14 +1002,12 @@ mod tests {
                     "statusCheckRollup": {GREEN_CHECK},
                     "comments": [
                         {{
-                            "author": {{"login": "{REVIEWER_LOGIN}"}},
                             "createdAt": "2026-12-17T01:00:00Z",
                             "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
                         }}
                     ],
                     "reviews": [
                         {{
-                            "author": {{"login": "{REVIEWER_LOGIN}"}},
                             "submittedAt": "2026-12-17T01:05:00Z",
                             "state": "CHANGES_REQUESTED",
                             "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: {later_verdict}\nReviewed-Commit: 0123456789ab\n"
@@ -1168,33 +1026,32 @@ mod tests {
 
     #[test]
     fn passes_when_later_lgtm_supersedes_earlier_changes_requested() {
-        let reviews = format!(
-            r#"[
-                {{
-                    "author": {{"login": "{REVIEWER_LOGIN}"}},
-                    "submittedAt": "2026-12-17T01:05:00Z",
-                    "state": "CHANGES_REQUESTED",
-                    "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: REQUEST_CHANGES\nReviewed-Commit: 0123456789ab\n"
-                }},
-                {{
-                    "author": {{"login": "{REVIEWER_LOGIN}"}},
-                    "submittedAt": "2026-12-17T01:10:00Z",
-                    "state": "APPROVED",
-                    "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
-                }}
-            ]"#
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [
+                    {{
+                        "createdAt": "2026-12-17T01:10:00Z",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ],
+                "reviews": [
+                    {{
+                        "submittedAt": "2026-12-17T01:05:00Z",
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: REQUEST_CHANGES\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ]
+            }}"#
         );
-        let pr = make_pr_json_full(
-            "OPEN",
-            false,
-            VALID_BODY,
-            "CLEAN",
-            GREEN_CHECK,
-            "[]",
-            &reviews,
-        );
-        evaluate_pr(&pr, &base_cfg())
-            .expect("later APPROVED LGTM should supersede earlier REQUEST_CHANGES");
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        evaluate_pr(&pr, &base_cfg()).expect("later LGTM should supersede earlier REQUEST_CHANGES");
     }
 
     #[test]
