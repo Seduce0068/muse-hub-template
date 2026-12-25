@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-dependency CLI wrapper for pc-bridge-gw (/cli/*).
+"""DEPRECATED (reference-only): Zero-dependency Python CLI wrapper for pc-bridge-gw (/cli/*).
 
-Rust port: scripts/pc-cli.rs (used locally). This Python version stays as the
-portable entry point for VMs without a cargo/rust-script toolchain.
+The canonical implementation is `scripts/pc-cli.rs` (installed by
+`scripts/pc-cli-bootstrap` on VMs as well as used locally). This Python version
+is no longer used by `scripts/pc-cli-bootstrap` and is kept solely as a
+reference implementation. Do not add new features here; update `scripts/pc-cli.rs`
+instead.
 """
 
 from __future__ import annotations
