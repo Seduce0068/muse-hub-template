@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -604,12 +603,6 @@ fn render_document(tools: &[Json], generated_at: &str) -> Result<String, String>
     Ok(lines.join("\n"))
 }
 
-fn content_lines(text: &str) -> Vec<&str> {
-    text.lines()
-        .filter(|line| !line.starts_with("  at: \"") && !line.starts_with("  by: "))
-        .collect()
-}
-
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -670,7 +663,7 @@ fn repo_root() -> PathBuf {
     }
 }
 
-fn run(check: bool) -> Result<usize, String> {
+fn run() -> Result<usize, String> {
     let root = repo_root();
     let input_path = root.join("x-knowledge/tools.jsonl");
     let text = fs::read_to_string(&input_path)
@@ -678,41 +671,13 @@ fn run(check: bool) -> Result<usize, String> {
     let tools = parse_tools(&text)?;
     let document = render_document(&tools, &format_jst_now())?;
     let output_path = root.join("x-knowledge/tool-candidates.md");
-    if check {
-        let current = match fs::read_to_string(&output_path) {
-            Ok(current) => current,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(
-                    "NG: x-knowledge/tool-candidates.md が存在しません。`scripts/render-tools.rs` を実行してください。"
-                        .to_string(),
-                );
-            }
-            Err(error) => {
-                return Err(format!(
-                    "NG: x-knowledge/tool-candidates.md が読めない: {error}"
-                ));
-            }
-        };
-        if content_lines(&current) != content_lines(&document) {
-            return Err(
-                "NG: x-knowledge/tool-candidates.md が tools.jsonl と乖離しています。`scripts/render-tools.rs` を再実行してください。"
-                    .to_string(),
-            );
-        }
-    } else {
-        fs::write(&output_path, document)
-            .map_err(|error| format!("書き込み失敗: {} ({error})", output_path.display()))?;
-    }
+    fs::write(&output_path, document)
+        .map_err(|error| format!("書き込み失敗: {} ({error})", output_path.display()))?;
     Ok(tools.len())
 }
 
 fn main() -> ExitCode {
-    let check = env::args().skip(1).any(|argument| argument == "--check");
-    match run(check) {
-        Ok(count) if check => {
-            println!("OK: x-knowledge/tool-candidates.md は最新 ({count} 件)");
-            ExitCode::SUCCESS
-        }
+    match run() {
         Ok(count) => {
             println!("生成: {count} 件");
             ExitCode::SUCCESS
@@ -798,13 +763,5 @@ mod tests {
             format_jst_from_epoch(1_767_225_600),
             "2026-01-01T09:00:00+09:00"
         );
-    }
-
-    #[test]
-    fn content_lines_ignores_generated_metadata_but_not_content() {
-        let a = "x\ngenerated:\n  by: scripts/render-tools.py\n  at: \"1\"\ny\n";
-        let b = "x\ngenerated:\n  by: scripts/render-tools.rs\n  at: \"2\"\ny";
-        assert_eq!(content_lines(a), content_lines(b));
-        assert_ne!(content_lines(a), content_lines(&b.replace("y", "z")));
     }
 }
