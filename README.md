@@ -42,5 +42,6 @@ python3 scripts/render-tools.py --check
 
 ## ライセンス
 
-AGPL-3.0（GNU Affero General Public License v3.0）。
-詳細は [LICENSE](LICENSE) を参照してください。
+`AGPL-3.0-or-later`（[LICENSE](LICENSE) を参照）。ただし `skills/last30days/` は
+上流 MIT スキルの複製であり、本リポジトリのライセンスの対象外です（上流 MIT
+文面は同梱されていません）。
