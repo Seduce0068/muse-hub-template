@@ -36,6 +36,6 @@ python3 scripts/render-tools.py --check
 ## CI Workflows
 
 - `.github/workflows/docs.yml` — runs shell/Python syntax checks, `validate.py`, and `render-tools.py --check`
-  on PRs and pushes to `main`.
+  on PRs and pushes to `master`.
 - `.github/workflows/secret-scan.yml` — runs pinned `betterleaks` commit scan on
-  PRs and pushes to `main`.
+  PRs and pushes to `master`.
