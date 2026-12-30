@@ -30,8 +30,8 @@ fn main() {
             match run(!no_triage) {
                 Ok(report) => {
                     println!("{}", report);
-                    if report.new_count > 0 {
-                        std::process::exit(0);
+                    if report.failed > 0 {
+                        std::process::exit(1);
                     }
                 }
                 Err(e) => {
@@ -93,9 +93,11 @@ fn run(enable_triage: bool) -> Result<Report, String> {
             report.skipped += 1;
             continue;
         }
-        known.insert(tweet_id.clone());
         match fetch_tweet(&url) {
             Ok(text) => {
+                let canonical_url =
+                    canonical_tweet_url(&url).unwrap_or_else(|_| url.trim().to_string());
+                known.insert(tweet_id.clone());
                 let kind = match decision_bin.as_deref() {
                     Some(bin) if !text.trim().is_empty() => match classify_kind(bin, &text) {
                         Some(k) => {
@@ -106,18 +108,18 @@ fn run(enable_triage: bool) -> Result<Report, String> {
                     },
                     _ => DEFAULT_KIND,
                 };
-                appended.push(record_line_with_kind(&tweet_id, &url, &text, kind));
+                appended.push(record_line_with_kind(
+                    &tweet_id,
+                    &canonical_url,
+                    &text,
+                    kind,
+                ));
                 report.new_count += 1;
             }
             Err(err) => {
-                eprintln!("x-ingest: fetch failed for tweet {tweet_id}: {err}");
-                appended.push(record_line_with_stage(
-                    &tweet_id,
-                    &url,
-                    "",
-                    DEFAULT_KIND,
-                    "none",
-                ));
+                // Transient oEmbed/network failures must not be recorded as post_fetched.
+                // Leave the tweet unrecorded so the next run can retry.
+                eprintln!("x-ingest: fetch failed for tweet {tweet_id} (will retry): {err}");
                 report.failed += 1;
             }
         }
@@ -247,7 +249,7 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
             "--state",
             "all",
             "--limit",
-            "5",
+            "20",
             "--json",
             "number,title",
         ])
@@ -260,32 +262,59 @@ fn fetch_issue_urls() -> Result<Vec<String>, String> {
         ));
     }
     let listing = String::from_utf8_lossy(&out.stdout);
-    let title_marker = format!("\"title\":\"{}\"", ISSUE_TITLE);
-    let Some(title_idx) = listing.find(&title_marker) else {
-        return Ok(Vec::new());
-    };
-    let object_start = listing[..title_idx].rfind('{').unwrap_or(0);
-    let object_end = listing[title_idx..]
-        .find('}')
-        .map(|i| title_idx + i)
-        .unwrap_or(listing.len());
-    let object = &listing[object_start..object_end];
-    let number = first_number_field(object, "number");
-    let Some(number) = number else {
+    let Some(number) = find_exact_issue_number(&listing, ISSUE_TITLE) else {
         return Ok(Vec::new());
     };
 
+    // Use gh api --paginate to avoid the 100-comment limit of `gh issue view --json comments`.
+    let endpoint = format!("repos/{REPO}/issues/{number}/comments?per_page=100");
     let out = Command::new("gh")
-        .args(["issue", "view", &number, "-R", REPO, "--json", "comments"])
+        .args(["api", "--paginate", &endpoint])
         .output()
-        .map_err(|e| format!("gh issue view: {e}"))?;
+        .map_err(|e| format!("gh api issue comments: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let first_line = stderr.lines().next().unwrap_or("unknown error").trim();
-        return Err(format!("gh issue view failed: {first_line}"));
+        return Err(format!("gh api issue comments failed: {first_line}"));
     }
     let body = String::from_utf8_lossy(&out.stdout);
     Ok(extract_x_urls(&body))
+}
+
+fn find_exact_issue_number(listing_json: &str, exact_title: &str) -> Option<String> {
+    // Parse a minimal top-level array of objects and require exact title match.
+    let mut rest = listing_json.trim_start();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    rest = &rest[1..];
+    while let Some(start) = rest.find('{') {
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, ch) in rest[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(start + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_idx) = end else { break };
+        let obj = &rest[start..=end_idx];
+        let title = json_field(obj, "title").unwrap_or_default();
+        if title == exact_title {
+            if let Some(number) = first_number_field(obj, "number") {
+                return Some(number);
+            }
+        }
+        rest = &rest[end_idx + 1..];
+    }
+    None
 }
 
 fn first_number_field(json: &str, key: &str) -> Option<String> {
@@ -900,5 +929,43 @@ mod tests {
             json_field(&invalid, "verification_stage").as_deref(),
             Some("none")
         );
+    }
+
+    #[test]
+    fn find_exact_issue_number_matches_title_only() {
+        let listing = r#"[
+          {"number": 7, "title": "not-x-inbox"},
+          {"number": 8, "title": "x-inbox-archive"},
+          {"number": 1, "title": "x-inbox"}
+        ]"#;
+        assert_eq!(
+            find_exact_issue_number(listing, "x-inbox").as_deref(),
+            Some("1")
+        );
+        assert_eq!(find_exact_issue_number(listing, "missing"), None);
+    }
+
+    #[test]
+    fn record_line_escapes_url_for_json() {
+        let line = record_line("123", "https://x.com/a/status/123?foo=1&bar=\"x\"", "ok");
+        assert_eq!(
+            json_field(&line, "url").as_deref(),
+            Some("https://x.com/a/status/123?foo=1&bar=\"x\"")
+        );
+    }
+
+    #[test]
+    fn extract_x_urls_dedupes_same_raw_url_but_different_variants_remain() {
+        // Raw dedupe removes exact duplicates; tweet_id dedupe happens in run() via known set.
+        let json = r#"{"comments":[{"body":"https://x.com/a/status/123 https://twitter.com/a/status/123 https://x.com/a/status/123"}]}"#;
+        let urls = extract_x_urls(json);
+        assert_eq!(
+            urls,
+            vec![
+                "https://twitter.com/a/status/123",
+                "https://x.com/a/status/123",
+            ]
+        );
+        assert_eq!(extract_tweet_id(&urls[0]), extract_tweet_id(&urls[1]));
     }
 }

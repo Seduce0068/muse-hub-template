@@ -59,7 +59,9 @@ fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
 
 fn validate_no_control_chars(label: &str, value: &str) -> Result<(), String> {
     if value.chars().any(|c| c.is_control()) {
-        return Err(format!("error: {label} contains invalid control characters"));
+        return Err(format!(
+            "error: {label} contains invalid control characters"
+        ));
     }
     Ok(())
 }
@@ -138,9 +140,7 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("error: cannot read response body: {e}"))?;
     if buf.len() as u64 > max_bytes {
-        return Err(format!(
-            "error: response exceeded {max_bytes} byte limit"
-        ));
+        return Err(format!("error: response exceeded {max_bytes} byte limit"));
     }
     Ok(buf)
 }
@@ -198,7 +198,9 @@ fn base64url_encode(input: &[u8]) -> String {
 }
 
 fn read_der_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
-    let first = *buf.get(*pos).ok_or("invalid DER signature: truncated length")?;
+    let first = *buf
+        .get(*pos)
+        .ok_or("invalid DER signature: truncated length")?;
     *pos += 1;
     if first < 0x80 {
         return Ok(first as usize);
@@ -209,7 +211,9 @@ fn read_der_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
     }
     let mut len = 0usize;
     for _ in 0..num_bytes {
-        let b = *buf.get(*pos).ok_or("invalid DER signature: truncated long length")?;
+        let b = *buf
+            .get(*pos)
+            .ok_or("invalid DER signature: truncated long length")?;
         *pos += 1;
         len = (len << 8) | (b as usize);
     }
@@ -217,13 +221,19 @@ fn read_der_len(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
 }
 
 fn read_der_int_32(buf: &[u8], pos: &mut usize) -> Result<[u8; 32], String> {
-    let tag = *buf.get(*pos).ok_or("invalid DER signature: missing INTEGER tag")?;
+    let tag = *buf
+        .get(*pos)
+        .ok_or("invalid DER signature: missing INTEGER tag")?;
     if tag != 0x02 {
-        return Err(format!("invalid DER signature: expected 0x02, got 0x{tag:02x}"));
+        return Err(format!(
+            "invalid DER signature: expected 0x02, got 0x{tag:02x}"
+        ));
     }
     *pos += 1;
     let len = read_der_len(buf, pos)?;
-    let end = pos.checked_add(len).ok_or("invalid DER signature: length overflow")?;
+    let end = pos
+        .checked_add(len)
+        .ok_or("invalid DER signature: length overflow")?;
     let mut val = buf
         .get(*pos..end)
         .ok_or("invalid DER signature: truncated INTEGER")?;
@@ -232,7 +242,10 @@ fn read_der_int_32(buf: &[u8], pos: &mut usize) -> Result<[u8; 32], String> {
         val = &val[1..];
     }
     if val.len() > 32 {
-        return Err(format!("invalid DER signature: integer too large ({})", val.len()));
+        return Err(format!(
+            "invalid DER signature: integer too large ({})",
+            val.len()
+        ));
     }
     let mut out = [0u8; 32];
     out[32 - val.len()..].copy_from_slice(val);
@@ -257,7 +270,12 @@ fn der_ecdsa_to_p1363(der: &[u8]) -> Result<[u8; 64], String> {
     Ok(out)
 }
 
-fn sign_es256_jwt(key_path: &Path, kid: &str, client_id: &str, audience: &str) -> Result<String, String> {
+fn sign_es256_jwt(
+    key_path: &Path,
+    kid: &str,
+    client_id: &str,
+    audience: &str,
+) -> Result<String, String> {
     let iat = now_secs();
     let exp = iat.saturating_add(60);
     let jti = format!("pc-{}-{:x}", std::process::id(), monotonic_nanos());
@@ -302,11 +320,12 @@ fn sign_es256_jwt(key_path: &Path, kid: &str, client_id: &str, audience: &str) -
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
-fn token_cache_path() -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(env::temp_dir);
+fn token_cache_dir() -> PathBuf {
+    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if runtime.is_dir() {
+            return runtime.join("pc-cli");
+        }
+    }
     let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
     let safe_user: String = user
         .chars()
@@ -317,7 +336,28 @@ fn token_cache_path() -> PathBuf {
     } else {
         safe_user
     };
-    base.join(format!("pc-cli-oauth-{safe_user}.json"))
+    home().join(".cache").join("pc-cli").join(safe_user)
+}
+
+fn ensure_private_dir(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() || (meta.mode() & 0o077) != 0 {
+                return false;
+            }
+            true
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn token_cache_path() -> PathBuf {
+    token_cache_dir().join("m2m-token.json")
 }
 
 fn read_cached_m2m_token_at(
@@ -382,6 +422,9 @@ fn write_cached_m2m_token_at(
     let Some(parent) = path.parent() else {
         return;
     };
+    if !ensure_private_dir(parent) {
+        return;
+    }
     let pid = std::process::id();
     let nanos = monotonic_nanos();
     for attempt in 0..8u32 {
@@ -451,7 +494,16 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
 
     let max_filesize = MAX_RESPONSE_BYTES.to_string();
     let mut child = Command::new("curl")
-        .args(["-q", "-sS", "--connect-timeout", "15", "--max-time", "30", "--max-filesize", &max_filesize])
+        .args([
+            "-q",
+            "-sS",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            &max_filesize,
+        ])
         .args(curl_proto_args(&token_url))
         .arg("-K")
         .arg(&cfg_path)
@@ -486,7 +538,9 @@ fn exchange_private_key_jwt(base_url: &str, assertion: &str) -> Result<(String, 
         .map_err(|_| format!("error: token endpoint returned non-JSON (HTTP {code})"))?;
     if code != 200 {
         let err_msg = body["error"].as_str().unwrap_or("token_exchange_failed");
-        return Err(format!("error: OAuth M2M token exchange failed (HTTP {code}: {err_msg})"));
+        return Err(format!(
+            "error: OAuth M2M token exchange failed (HTTP {code}: {err_msg})"
+        ));
     }
     let access_token = body["access_token"]
         .as_str()
@@ -543,7 +597,9 @@ fn resolve_m2m_key_path() -> Option<PathBuf> {
     if let Some(val) = read_m2m_setting("PC_CLI_M2M_KEY_FILE") {
         return Some(PathBuf::from(val));
     }
-    [default_m2m_key_file(), alt_m2m_key_file()].into_iter().find(|def| def.is_file())
+    [default_m2m_key_file(), alt_m2m_key_file()]
+        .into_iter()
+        .find(|def| def.is_file())
 }
 
 struct M2mContext {
@@ -569,10 +625,9 @@ fn mint_m2m_token(ctx: &M2mContext) -> Result<String, String> {
 
 fn resolve_token(base_url: &str) -> Result<ResolvedAuth, String> {
     if let Some(key_path) = resolve_m2m_key_path() {
-        let client_id = read_m2m_setting("PC_CLI_M2M_CLIENT_ID")
-            .unwrap_or_else(|| "pc-cli-vm".to_string());
-        let kid = read_m2m_setting("PC_CLI_M2M_KID")
-            .unwrap_or_else(|| "vm-1".to_string());
+        let client_id =
+            read_m2m_setting("PC_CLI_M2M_CLIENT_ID").unwrap_or_else(|| "pc-cli-vm".to_string());
+        let kid = read_m2m_setting("PC_CLI_M2M_KID").unwrap_or_else(|| "vm-1".to_string());
         let ctx = M2mContext {
             base_url: base_url.to_string(),
             client_id,
@@ -680,14 +735,23 @@ fn http_json(
 
     let max_filesize = MAX_RESPONSE_BYTES.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-sS", "--connect-timeout", "15", "--max-time", "110", "--max-filesize", &max_filesize])
-        .args(curl_proto_args(url))
-        .arg("-K")
-        .arg(&cfg_path)
-        .arg("-o")
-        .arg(&body_path)
-        .arg("-w")
-        .arg("%{http_code}");
+    cmd.args([
+        "-q",
+        "-sS",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "110",
+        "--max-filesize",
+        &max_filesize,
+    ])
+    .args(curl_proto_args(url))
+    .arg("-K")
+    .arg(&cfg_path)
+    .arg("-o")
+    .arg(&body_path)
+    .arg("-w")
+    .arg("%{http_code}");
     if payload.is_some() {
         cmd.args(["-X", method, "--data-binary", "@-"]);
     }
@@ -726,9 +790,8 @@ fn http_json(
     let body = if raw.is_empty() {
         json!({})
     } else {
-        serde_json::from_slice(&raw).unwrap_or_else(|_| {
-            json!({"error": String::from_utf8_lossy(&raw).to_string()})
-        })
+        serde_json::from_slice(&raw)
+            .unwrap_or_else(|_| json!({"error": String::from_utf8_lossy(&raw).to_string()}))
     };
     Ok(Response { code, body })
 }
@@ -811,7 +874,9 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
             let mut payload = json!({});
             if let Some(dir) = rest.first() {
                 if dir != "Download" && dir != "Documents" {
-                    return Err(format!("error: invalid dir `{dir}` (expected Download or Documents)"));
+                    return Err(format!(
+                        "error: invalid dir `{dir}` (expected Download or Documents)"
+                    ));
                 }
                 payload["dir"] = json!(dir);
             }
@@ -819,7 +884,11 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         }
         "phone-notify" | "notify" => {
             need(2)?;
-            let tool = if command == "notify" { "pc.notify" } else { "phone.notify" };
+            let tool = if command == "notify" {
+                "pc.notify"
+            } else {
+                "phone.notify"
+            };
             Ok(Cmd::Tool(
                 tool.to_string(),
                 json!({"title": rest[0], "body": rest[1]}),
@@ -834,19 +903,31 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         }
         "read" => {
             need(1)?;
-            Ok(Cmd::Tool("pc.read_file".to_string(), json!({"path": rest[0]})))
+            Ok(Cmd::Tool(
+                "pc.read_file".to_string(),
+                json!({"path": rest[0]}),
+            ))
         }
         "git-status" => {
             need(1)?;
-            Ok(Cmd::Tool("pc.git_status".to_string(), json!({"repo_path": rest[0]})))
+            Ok(Cmd::Tool(
+                "pc.git_status".to_string(),
+                json!({"repo_path": rest[0]}),
+            ))
         }
         "git-diff" => {
             need(1)?;
-            Ok(Cmd::Tool("pc.git_diff".to_string(), json!({"repo_path": rest[0]})))
+            Ok(Cmd::Tool(
+                "pc.git_diff".to_string(),
+                json!({"repo_path": rest[0]}),
+            ))
         }
         "ask" => {
             need(1)?;
-            Ok(Cmd::Tool("pc.dsh_ask".to_string(), json!({"prompt": rest[0]})))
+            Ok(Cmd::Tool(
+                "pc.dsh_ask".to_string(),
+                json!({"prompt": rest[0]}),
+            ))
         }
         "hub-state" => {
             let mut payload = json!({});
@@ -993,7 +1074,9 @@ fn main() -> std::process::ExitCode {
             println!("{}", pretty(&response.body["result"]));
         }
     } else {
-        let message = response.body.get("text")
+        let message = response
+            .body
+            .get("text")
             .or_else(|| response.body.get("error"))
             .unwrap_or(&response.body);
         eprintln!("error ({}): {message}", response.code);
@@ -1034,7 +1117,14 @@ mod tests {
     fn read_cached_m2m_token_rejects_permissive_or_expired_files() {
         let dir = create_private_temp_dir("pc-cli-test").unwrap();
         let cache = dir.0.join("cache.json");
-        write_cached_m2m_token_at(&cache, "https://gw.example", "cid", "kid1", "tok123", 10_000);
+        write_cached_m2m_token_at(
+            &cache,
+            "https://gw.example",
+            "cid",
+            "kid1",
+            "tok123",
+            10_000,
+        );
 
         // Valid 0600 cache well before expiry
         assert_eq!(
@@ -1081,5 +1171,23 @@ mod tests {
         assert!(parse_args(&["hub-state".into(), "10".into()]).is_ok());
         assert!(parse_args(&["hub-search".into(), "q".into(), "21".into()]).is_err());
         assert!(parse_args(&["call".into(), "pc.status".into(), "[]".into()]).is_err());
+    }
+
+    #[test]
+    fn ensure_private_dir_creates_0700_and_rejects_bad_modes() {
+        let dir = create_private_temp_dir("pc-cli-test").unwrap();
+        let target = dir.0.join("cache-dir");
+        assert!(ensure_private_dir(&target));
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        // Existing good dir is accepted.
+        assert!(ensure_private_dir(&target));
+
+        // Permissive dir is rejected.
+        let bad = dir.0.join("bad-dir");
+        fs::DirBuilder::new().mode(0o755).create(&bad).unwrap();
+        assert!(!ensure_private_dir(&bad));
     }
 }
