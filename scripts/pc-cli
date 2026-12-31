@@ -3,6 +3,10 @@
 
 Rust port: scripts/pc-cli.rs (used locally). This Python version stays as the
 portable entry point for VMs without a cargo/rust-script toolchain.
+
+Note: this fallback supports only legacy static `PC_CLI_TOKEN` / `CLI_TOKEN`
+auth. SEP-1046 M2M (`private_key_jwt`) is implemented in `scripts/pc-cli.rs`;
+use the Rust binary when `CLI_TOKEN` is disabled on pc-bridge-gw.
 """
 
 from __future__ import annotations
@@ -51,6 +55,15 @@ def _validate_token(token: str, source: str) -> str:
     return token
 
 
+def _m2m_configured() -> bool:
+    if os.environ.get("PC_CLI_M2M_KEY_FILE", "").strip():
+        return True
+    for p in (Path.home() / ".config/cloudflare/pc-cli-m2m.pem", Path.home() / ".config/pc-cli/m2m.pem"):
+        if p.is_file():
+            return True
+    return False
+
+
 def resolve_token() -> str:
     env_tok = os.environ.get("PC_CLI_TOKEN", "").strip()
     if env_tok:
@@ -68,6 +81,12 @@ def resolve_token() -> str:
         except OSError as exc:
             print(f"error: failed reading {DEFAULT_ENV_FILE}: {exc}", file=sys.stderr)
             sys.exit(2)
+    if _m2m_configured():
+        print(
+            "error: this Python pc-cli fallback does not support SEP-1046 M2M auth; use scripts/pc-cli.rs (Rust) or set legacy PC_CLI_TOKEN/CLI_TOKEN",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     print(
         f"error: CLI token not configured (set PC_CLI_TOKEN or {DEFAULT_ENV_FILE})",
         file=sys.stderr,

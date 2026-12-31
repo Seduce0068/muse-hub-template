@@ -305,6 +305,7 @@ struct Config {
     allow_no_checks: bool,
     delete_branch: bool,
     log_file: Option<String>,
+    allowed_authors: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,12 +352,46 @@ fn is_hex_sha(s: &str, min_len: usize, max_len: usize) -> bool {
     (min_len..=max_len).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_fence_delim(trimmed: &str) -> Option<char> {
+    let bytes = trimmed.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|b| **b == ch).count();
+    if count >= 3 {
+        Some(ch as char)
+    } else {
+        None
+    }
+}
+
 /// Extract all line-level `Key: value` occurrences (case-insensitive key, trimmed).
+/// Ignores fenced code blocks (```/~~~), indented code blocks, and `>` blockquotes.
 fn extract_header_values(text: &str, key: &str) -> Vec<String> {
     let key_lower = key.to_ascii_lowercase();
     let mut values = Vec::new();
+    let mut in_fence: Option<char> = None;
     for line in text.lines() {
         let trimmed = line.trim();
+        if let Some(fence_ch) = in_fence {
+            if let Some(delim) = is_fence_delim(trimmed) {
+                if delim == fence_ch {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(delim) = is_fence_delim(trimmed) {
+            in_fence = Some(delim);
+            continue;
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            continue;
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.trim().to_ascii_lowercase() == key_lower {
                 let val = v.trim();
@@ -489,7 +524,9 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
                 let status = item.get("status").and_then(Json::as_str).unwrap_or("");
                 let conclusion = item.get("conclusion").and_then(Json::as_str).unwrap_or("");
                 if status != "COMPLETED" {
-                    errors.push(format!("CheckRun '{name}' is not completed (status={status})"));
+                    errors.push(format!(
+                        "CheckRun '{name}' is not completed (status={status})"
+                    ));
                 } else if !matches!(conclusion, "SUCCESS" | "NEUTRAL" | "SKIPPED") {
                     errors.push(format!(
                         "CheckRun '{name}' failed (conclusion={conclusion})"
@@ -520,43 +557,124 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         order: usize,
         body: &'a str,
         review_state: Option<&'a str>,
+        author_login: &'a str,
+        author_assoc: &'a str,
     }
+
+    let is_authorized = |login: &str, assoc: &str| -> bool {
+        let assoc_ok = matches!(
+            assoc.to_ascii_uppercase().as_str(),
+            "OWNER" | "MEMBER" | "COLLABORATOR"
+        );
+        let login_norm = login.trim().to_ascii_lowercase();
+        let allowlisted =
+            !login_norm.is_empty() && cfg.allowed_authors.iter().any(|a| a == &login_norm);
+        assoc_ok || allowlisted
+    };
 
     let mut events: Vec<ReviewEvent<'_>> = Vec::new();
     if let Some(comments) = pr_json.get("comments").and_then(Json::as_array) {
         for c in comments {
             if let Some(b) = c.get("body").and_then(Json::as_str) {
                 let ts = c.get("createdAt").and_then(Json::as_str).unwrap_or("");
+                let author_login = c
+                    .get("author")
+                    .and_then(|a| a.get("login"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let author_assoc = c
+                    .get("authorAssociation")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
                 let order = events.len();
                 events.push(ReviewEvent {
                     timestamp: ts,
                     order,
                     body: b,
                     review_state: None,
+                    author_login,
+                    author_assoc,
                 });
             }
         }
     }
+    // Track latest effective review state per authorized reviewer (ignore DISMISSED/COMMENTED/PENDING).
+    let mut latest_review_state_by_author: Vec<(String, String, usize, String)> = Vec::new();
     if let Some(reviews) = pr_json.get("reviews").and_then(Json::as_array) {
         for r in reviews {
+            let state = r.get("state").and_then(Json::as_str).unwrap_or("");
+            let author_login = r
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            let author_assoc = r
+                .get("authorAssociation")
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            let ts = r
+                .get("submittedAt")
+                .and_then(Json::as_str)
+                .or_else(|| r.get("createdAt").and_then(Json::as_str))
+                .unwrap_or("");
+            let order = events.len();
+            if is_authorized(author_login, author_assoc) {
+                let normalized = state.to_ascii_uppercase();
+                if matches!(
+                    normalized.as_str(),
+                    "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+                ) {
+                    let login_norm = author_login.trim().to_ascii_lowercase();
+                    if !login_norm.is_empty() {
+                        latest_review_state_by_author.push((
+                            login_norm.clone(),
+                            ts.to_string(),
+                            order,
+                            normalized.clone(),
+                        ));
+                    }
+                }
+            }
             if let Some(b) = r.get("body").and_then(Json::as_str) {
-                let ts = r
-                    .get("submittedAt")
-                    .and_then(Json::as_str)
-                    .or_else(|| r.get("createdAt").and_then(Json::as_str))
-                    .unwrap_or("");
-                let state = r.get("state").and_then(Json::as_str);
-                let order = events.len();
                 events.push(ReviewEvent {
                     timestamp: ts,
                     order,
                     body: b,
-                    review_state: state,
+                    review_state: Some(state),
+                    author_login,
+                    author_assoc,
                 });
             }
         }
     }
-    events.sort_by(|a, b| a.timestamp.cmp(b.timestamp).then_with(|| a.order.cmp(&b.order)));
+    // Determine latest effective state per reviewer login.
+    {
+        let mut by_login: std::collections::BTreeMap<String, (String, usize, String)> =
+            std::collections::BTreeMap::new();
+        for (login, ts, order, st) in &latest_review_state_by_author {
+            let replace = match by_login.get(login) {
+                None => true,
+                Some((prev_ts, prev_order, _)) => {
+                    ts > prev_ts || (ts == prev_ts && *order >= *prev_order)
+                }
+            };
+            if replace {
+                by_login.insert(login.clone(), (ts.clone(), *order, st.clone()));
+            }
+        }
+        for (login, (_, _, st)) in by_login {
+            if st == "CHANGES_REQUESTED" {
+                errors.push(format!(
+                    "active GitHub review state is CHANGES_REQUESTED (author={login})"
+                ));
+            }
+        }
+    }
+    events.sort_by(|a, b| {
+        a.timestamp
+            .cmp(b.timestamp)
+            .then_with(|| a.order.cmp(&b.order))
+    });
 
     let mut latest_verdict: Option<String> = None;
     for event in &events {
@@ -577,19 +695,42 @@ fn evaluate_pr(pr_json: &Json, cfg: &Config) -> Result<GatePass, Vec<String>> {
         if !(reviewer_ok && commit_ok) {
             continue;
         }
-        if let Some(v) = verdicts.last() {
+        if !is_authorized(event.author_login, event.author_assoc) {
+            errors.push(format!(
+                "LGTM proof author is not authorized (login='{}', association='{}')",
+                event.author_login, event.author_assoc
+            ));
+            continue;
+        }
+        let mut normalized_verdicts: Vec<String> = Vec::new();
+        for v in &verdicts {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                latest_verdict = Some(trimmed.to_string());
-                continue;
+                normalized_verdicts.push(trimmed.to_string());
             }
         }
-        if event
-            .review_state
-            .is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED"))
-        {
-            latest_verdict = Some("CHANGES_REQUESTED".to_string());
+        if normalized_verdicts.is_empty() {
+            if event
+                .review_state
+                .is_some_and(|s| s.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+            {
+                latest_verdict = Some("CHANGES_REQUESTED".to_string());
+            }
+            continue;
         }
+        let first_norm = normalized_verdicts[0].to_ascii_uppercase();
+        if normalized_verdicts
+            .iter()
+            .any(|v| v.to_ascii_uppercase() != first_norm)
+        {
+            errors.push(format!(
+                "conflicting Cross-Harness-Verdict values in one review event: {:?}",
+                normalized_verdicts
+            ));
+            latest_verdict = Some("CONFLICT".to_string());
+            continue;
+        }
+        latest_verdict = Some(normalized_verdicts.last().cloned().unwrap());
     }
 
     match latest_verdict.as_deref() {
@@ -645,6 +786,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
     let mut allow_no_checks = false;
     let mut delete_branch = true;
     let mut log_file: Option<String> = None;
+    let mut allowed_authors: Vec<String> = Vec::new();
 
     let mut it = args.into_iter().skip(1);
     while let Some(arg) = it.next() {
@@ -680,6 +822,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
             "--log-file" => {
                 log_file = Some(it.next().ok_or("--log-file requires a value")?);
             }
+            "--allowed-author" => {
+                let v = it.next().ok_or("--allowed-author requires a value")?;
+                if v.trim().is_empty() {
+                    return Err("--allowed-author must not be empty".to_string());
+                }
+                allowed_authors.push(v.trim().to_ascii_lowercase());
+            }
             "--help" | "-h" => {
                 return Err(usage());
             }
@@ -702,6 +851,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String>
         allow_no_checks,
         delete_branch,
         log_file,
+        allowed_authors,
     })
 }
 
@@ -713,7 +863,8 @@ fn usage() -> String {
        --dry-run                 Evaluate gate only, do not merge\n\
        --allow-no-checks         Allow empty statusCheckRollup\n\
        --no-delete-branch        Keep remote branch after squash merge\n\
-       --log-file <path>         Append gate decisions to file"
+       --log-file <path>         Append gate decisions to file
+       --allowed-author <login>  Allow LGTM proof from this GitHub login (repeatable)"
         .to_string()
 }
 
@@ -868,6 +1019,7 @@ mod tests {
             allow_no_checks: false,
             delete_branch: true,
             log_file: None,
+            allowed_authors: Vec::new(),
         }
     }
 
@@ -895,7 +1047,7 @@ mod tests {
                 "headRefOid": "{SHA}",
                 "url": "https://github.com/<owner>/muse-hub-template/pull/42",
                 "statusCheckRollup": {checks_json},
-                "comments": [{{"body": "{}"}}],
+                "comments": [{{"body": "{}", "author": {{"login": "reviewer-bot"}}, "authorAssociation": "MEMBER", "createdAt": "2026-12-17T01:00:00Z"}}],
                 "reviews": []
             }}"#,
             esc(body),
@@ -949,7 +1101,8 @@ mod tests {
 
     #[test]
     fn blocks_pending_or_failed_ci() {
-        let pending = r#"[{"__typename":"CheckRun","name":"ci","status":"IN_PROGRESS","conclusion":""}]"#;
+        let pending =
+            r#"[{"__typename":"CheckRun","name":"ci","status":"IN_PROGRESS","conclusion":""}]"#;
         let pr = make_pr_json("OPEN", false, VALID_BODY, "CLEAN", pending, VALID_LGTM);
         let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("not completed")));
@@ -1003,6 +1156,8 @@ mod tests {
                     "comments": [
                         {{
                             "createdAt": "2026-12-17T01:00:00Z",
+                            "author": {{"login":"reviewer-bot"}},
+                            "authorAssociation": "MEMBER",
                             "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
                         }}
                     ],
@@ -1010,6 +1165,8 @@ mod tests {
                         {{
                             "submittedAt": "2026-12-17T01:05:00Z",
                             "state": "CHANGES_REQUESTED",
+                            "author": {{"login":"reviewer-bot"}},
+                            "authorAssociation": "MEMBER",
                             "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: {later_verdict}\nReviewed-Commit: 0123456789ab\n"
                         }}
                     ]
@@ -1018,14 +1175,15 @@ mod tests {
             let pr = JsonParser::new(&raw).parse().expect("valid test json");
             let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
             assert!(
-                errs.iter().any(|e| e.contains(later_verdict)),
+                errs.iter()
+                    .any(|e| e.contains(later_verdict) || e.contains("CHANGES_REQUESTED")),
                 "expected latest verdict '{later_verdict}' to block merge, got {errs:?}"
             );
         }
     }
 
     #[test]
-    fn passes_when_later_lgtm_supersedes_earlier_changes_requested() {
+    fn blocks_when_active_changes_requested_review_exists_even_after_later_lgtm_comment() {
         let raw = format!(
             r#"{{
                 "state": "OPEN",
@@ -1038,6 +1196,8 @@ mod tests {
                 "comments": [
                     {{
                         "createdAt": "2026-12-17T01:10:00Z",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
                         "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
                     }}
                 ],
@@ -1045,13 +1205,19 @@ mod tests {
                     {{
                         "submittedAt": "2026-12-17T01:05:00Z",
                         "state": "CHANGES_REQUESTED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
                         "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: REQUEST_CHANGES\nReviewed-Commit: 0123456789ab\n"
                     }}
                 ]
             }}"#
         );
         let pr = JsonParser::new(&raw).parse().expect("valid test json");
-        evaluate_pr(&pr, &base_cfg()).expect("later LGTM should supersede earlier REQUEST_CHANGES");
+        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("CHANGES_REQUESTED")),
+            "active CHANGES_REQUESTED review must block merge, got {errs:?}"
+        );
     }
 
     #[test]
@@ -1071,11 +1237,13 @@ mod tests {
     #[test]
     fn blocks_decorated_or_unknown_author_harness_fail_closed() {
         for bad_author in ["`gemini`", "gemini (Gemini Task)", "unknown-harness"] {
-            let body = format!("Summary\n\nAuthor-Harness: {bad_author}\nReview-Request: gemini-task\n");
+            let body =
+                format!("Summary\n\nAuthor-Harness: {bad_author}\nReview-Request: gemini-task\n");
             let pr = make_pr_json("OPEN", false, &body, "CLEAN", GREEN_CHECK, VALID_LGTM);
             let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
             assert!(
-                errs.iter().any(|e| e.contains("unknown or decorated 'Author-Harness:'")),
+                errs.iter()
+                    .any(|e| e.contains("unknown or decorated 'Author-Harness:'")),
                 "expected fail-closed error for {bad_author}, got {errs:?}"
             );
         }
@@ -1090,5 +1258,172 @@ mod tests {
         let pr = make_pr_json("OPEN", false, body, "CLEAN", GREEN_CHECK, lgtm);
         let errs = evaluate_pr(&pr, &cfg).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("SELF_MERGE_BLOCKED")));
+    }
+
+    #[test]
+    fn ignores_lgtm_inside_fenced_or_quoted_blocks() {
+        let lgtm = "```\nCross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n```\n> Cross-Harness-Reviewer: gemini\n> Cross-Harness-Verdict: LGTM\n> Reviewed-Commit: 0123456789ab\n";
+        let pr = make_pr_json("OPEN", false, VALID_BODY, "CLEAN", GREEN_CHECK, lgtm);
+        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("missing valid LGTM review comment")),
+            "got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn blocks_unauthorized_comment_author() {
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [{{"body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n", "author": {{"login":"outsider"}}, "authorAssociation":"NONE", "createdAt":"2026-12-17T01:00:00Z"}}],
+                "reviews": []
+            }}"#
+        );
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("not authorized")),
+            "got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn blocks_conflicting_verdicts_in_same_comment() {
+        let body = "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nCross-Harness-Verdict: REQUEST_CHANGES\nReviewed-Commit: 0123456789ab\n";
+        let pr = make_pr_json("OPEN", false, VALID_BODY, "CLEAN", GREEN_CHECK, body);
+        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("conflicting Cross-Harness-Verdict")),
+            "got {errs:?}"
+        );
+    }
+
+    #[test]
+    fn passes_when_changes_requested_review_is_later_approved_by_same_reviewer() {
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [
+                    {{
+                        "createdAt": "2026-12-17T01:10:00Z",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ],
+                "reviews": [
+                    {{
+                        "submittedAt": "2026-12-17T01:05:00Z",
+                        "state": "CHANGES_REQUESTED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": ""
+                    }},
+                    {{
+                        "submittedAt": "2026-12-17T01:15:00Z",
+                        "state": "APPROVED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": ""
+                    }}
+                ]
+            }}"#
+        );
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        evaluate_pr(&pr, &base_cfg()).expect("later APPROVED should clear CHANGES_REQUESTED state");
+    }
+
+    #[test]
+    fn passes_when_changes_requested_review_is_dismissed() {
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [
+                    {{
+                        "createdAt": "2026-12-17T01:10:00Z",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ],
+                "reviews": [
+                    {{
+                        "submittedAt": "2026-12-17T01:05:00Z",
+                        "state": "CHANGES_REQUESTED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": "needs fix"
+                    }},
+                    {{
+                        "submittedAt": "2026-12-17T01:15:00Z",
+                        "state": "DISMISSED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": ""
+                    }}
+                ]
+            }}"#
+        );
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        evaluate_pr(&pr, &base_cfg()).expect("dismissed CHANGES_REQUESTED should not block");
+    }
+
+    #[test]
+    fn blocks_when_latest_review_state_is_changes_requested_without_headers() {
+        let raw = format!(
+            r#"{{
+                "state": "OPEN",
+                "isDraft": false,
+                "body": "Summary\n\nAuthor-Harness: dsh\nReview-Request: gemini-task\n",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "{SHA}",
+                "url": "https://github.com/<owner>/muse-hub-template/pull/42",
+                "statusCheckRollup": {GREEN_CHECK},
+                "comments": [
+                    {{
+                        "createdAt": "2026-12-17T01:00:00Z",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": "Cross-Harness-Reviewer: gemini\nCross-Harness-Verdict: LGTM\nReviewed-Commit: 0123456789ab\n"
+                    }}
+                ],
+                "reviews": [
+                    {{
+                        "submittedAt": "2026-12-17T01:05:00Z",
+                        "state": "CHANGES_REQUESTED",
+                        "author": {{"login":"reviewer-bot"}},
+                        "authorAssociation": "MEMBER",
+                        "body": ""
+                    }}
+                ]
+            }}"#
+        );
+        let pr = JsonParser::new(&raw).parse().expect("valid test json");
+        let errs = evaluate_pr(&pr, &base_cfg()).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains("CHANGES_REQUESTED")),
+            "got {errs:?}"
+        );
     }
 }
