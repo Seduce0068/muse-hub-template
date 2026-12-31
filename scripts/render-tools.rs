@@ -663,35 +663,154 @@ fn repo_root() -> PathBuf {
     }
 }
 
-fn run() -> Result<usize, String> {
-    let root = repo_root();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Write,
+    Check,
+    Help,
+}
+
+fn parse_args<I, S>(args: I) -> Result<Mode, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut mode = Mode::Write;
+    for arg in args {
+        match arg.as_ref() {
+            "--check" => mode = Mode::Check,
+            "-h" | "--help" => return Ok(Mode::Help),
+            other => {
+                return Err(format!(
+                    "不明な引数: {other}\n使い方: render-tools.rs [--check]"
+                ));
+            }
+        }
+    }
+    Ok(mode)
+}
+
+fn normalize_for_check(text: &str) -> String {
+    let mut in_frontmatter = false;
+    let mut normalized = Vec::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx == 0 && line == "---" {
+            in_frontmatter = true;
+            normalized.push(line);
+        } else if in_frontmatter && line == "---" {
+            in_frontmatter = false;
+            normalized.push(line);
+        } else if in_frontmatter {
+            if line.starts_with("  at:") {
+                normalized.push("  at: <volatile>");
+            } else if matches!(
+                line,
+                "  by: scripts/render-tools.py" | "  by: scripts/render-tools.rs"
+            ) {
+                normalized.push("  by: scripts/render-tools");
+            } else {
+                normalized.push(line);
+            }
+        } else {
+            normalized.push(line);
+        }
+    }
+    normalized.join("\n")
+}
+
+fn run_in_root(root: &Path, check: bool) -> Result<usize, String> {
     let input_path = root.join("x-knowledge/tools.jsonl");
     let text = fs::read_to_string(&input_path)
         .map_err(|error| format!("tools.jsonl が読めない: {error}"))?;
     let tools = parse_tools(&text)?;
     let document = render_document(&tools, &format_jst_now())?;
     let output_path = root.join("x-knowledge/tool-candidates.md");
+    if check {
+        let existing = fs::read_to_string(&output_path)
+            .map_err(|error| format!("tool-candidates.md が読めない: {error}"))?;
+        if normalize_for_check(&existing) != normalize_for_check(&document) {
+            return Err(
+                "差分あり: x-knowledge/tool-candidates.md が古いため scripts/render-tools.rs を再実行してください"
+                    .to_string(),
+            );
+        }
+        return Ok(tools.len());
+    }
     fs::write(&output_path, document)
         .map_err(|error| format!("書き込み失敗: {} ({error})", output_path.display()))?;
     Ok(tools.len())
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(count) => {
-            println!("生成: {count} 件");
-            ExitCode::SUCCESS
-        }
+    let mode = match parse_args(env::args().skip(1)) {
+        Ok(mode) => mode,
         Err(message) => {
             eprintln!("{message}");
-            ExitCode::from(1)
+            return ExitCode::from(2);
         }
+    };
+    match mode {
+        Mode::Help => {
+            println!("使い方: render-tools.rs [--check]");
+            ExitCode::SUCCESS
+        }
+        Mode::Check => match run_in_root(&repo_root(), true) {
+            Ok(count) => {
+                println!("最新: {count} 件");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        Mode::Write => match run_in_root(&repo_root(), false) {
+            Ok(count) => {
+                println!("生成: {count} 件");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!("muse-hub-render-{}-{}-{}", std::process::id(), id, label);
+            let mut path = env::temp_dir().join(&name);
+            if fs::create_dir_all(&path).is_err() {
+                path = PathBuf::from("/tmp").join(&name);
+                fs::create_dir_all(&path).expect("create temp dir");
+            }
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn encoded_string(value: &str) -> String {
         let mut out = String::from("\"");
@@ -721,6 +840,18 @@ mod tests {
             encoded_string("readme_read"),
             encoded_string(notes),
         )
+    }
+
+    fn write_sample_tools(root: &Path) {
+        let xk = root.join("x-knowledge");
+        fs::create_dir_all(&xk).expect("create x-knowledge");
+        let content = [
+            tool_json_with_notes("top/repo", 100, "ok"),
+            tool_json_with_notes("a/tie", 10, "note"),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(xk.join("tools.jsonl"), content).expect("write tools.jsonl");
     }
 
     #[test]
@@ -763,5 +894,81 @@ mod tests {
             format_jst_from_epoch(1_767_225_600),
             "2026-01-01T09:00:00+09:00"
         );
+    }
+
+    #[test]
+    fn parse_args_recognizes_check_help_and_rejects_unknown() {
+        assert_eq!(parse_args::<[&str; 0], _>([]), Ok(Mode::Write));
+        assert_eq!(parse_args(["--check"]), Ok(Mode::Check));
+        assert_eq!(parse_args(["--help"]), Ok(Mode::Help));
+        assert_eq!(parse_args(["-h"]), Ok(Mode::Help));
+        assert!(parse_args(["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn check_passes_on_fresh_file_ignoring_volatile_timestamp_without_overwriting() {
+        let temp = TempDir::new("check-fresh");
+        write_sample_tools(temp.path());
+        assert_eq!(run_in_root(temp.path(), false), Ok(2));
+
+        let output_path = temp.path().join("x-knowledge/tool-candidates.md");
+        let original = fs::read_to_string(&output_path).expect("read rendered");
+        let with_old_ts = original
+            .lines()
+            .map(|line| {
+                if line.starts_with("  at:") {
+                    "  at: \"2020-01-01T00:00:00+09:00\""
+                } else if line == "  by: scripts/render-tools.rs" {
+                    "  by: scripts/render-tools.py"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&output_path, &with_old_ts).expect("write modified timestamp");
+
+        assert_eq!(run_in_root(temp.path(), true), Ok(2));
+        assert_eq!(run_in_root(temp.path(), true), Ok(2));
+        let after = fs::read_to_string(&output_path).expect("read after check");
+        assert_eq!(after, with_old_ts);
+    }
+
+    #[test]
+    fn check_fails_on_stale_file_without_overwriting() {
+        let temp = TempDir::new("check-stale");
+        write_sample_tools(temp.path());
+        assert_eq!(run_in_root(temp.path(), false), Ok(2));
+
+        let output_path = temp.path().join("x-knowledge/tool-candidates.md");
+        let stale = fs::read_to_string(&output_path)
+            .expect("read rendered")
+            .replace("| ok |", "| stale |");
+        fs::write(&output_path, &stale).expect("write stale");
+
+        let err = run_in_root(temp.path(), true).unwrap_err();
+        assert!(err.contains("差分あり"), "{err}");
+        let after = fs::read_to_string(&output_path).expect("read after check");
+        assert_eq!(after, stale);
+    }
+
+    #[test]
+    fn check_fails_when_output_missing_without_creating_it() {
+        let temp = TempDir::new("check-missing");
+        write_sample_tools(temp.path());
+
+        let err = run_in_root(temp.path(), true).unwrap_err();
+        assert!(err.contains("tool-candidates.md が読めない"), "{err}");
+        assert!(!temp.path().join("x-knowledge/tool-candidates.md").exists());
+    }
+
+    #[test]
+    fn normalize_for_check_only_normalizes_frontmatter_lines() {
+        let doc = "---\ngenerated:\n  by: scripts/render-tools.py\n  at: \"2026-01-01T00:00:00+09:00\"\n---\n\n  at: \"body-value\"\n";
+        let normalized = normalize_for_check(doc);
+        assert!(normalized.contains("  by: scripts/render-tools\n"));
+        assert!(normalized.contains("  at: <volatile>\n"));
+        assert!(normalized.contains("\n  at: \"body-value\"\n"));
     }
 }
