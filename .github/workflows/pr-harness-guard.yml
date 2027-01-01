@@ -2,31 +2,14 @@ name: pr-harness-guard
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
-
-concurrency:
-  group: pr-harness-guard-${{ github.ref }}
-  cancel-in-progress: true
+  pull-requests: read
 
 jobs:
-  check-author-harness:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Verify Author-Harness metadata in PR body
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          python3 - << 'PY'
-          import os, re, sys
-
-          body = os.environ.get("PR_BODY", "")
-          m = re.search(r"(?im)^Author-Harness:\s*(dsh|agy|opencode|gemini|human|bot|claude)\s*$", body)
-          if not m:
-              print("::error::PR body must include a line 'Author-Harness: <dsh|agy|opencode|gemini|human|bot|claude>' for cross-harness merge separation.")
-              sys.exit(1)
-          print(f"Verified Author-Harness: {m.group(1).lower()}")
-          PY
+  guard:
+    uses: Seduce0068/workflows/.github/workflows/pr-harness-guard.yml@1f414990afb6a3fdc2c790806e87bce5770d1dc2 # v1
+    with:
+      runner: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
