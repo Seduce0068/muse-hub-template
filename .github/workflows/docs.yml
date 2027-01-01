@@ -46,4 +46,4 @@ jobs:
 
       - name: Run x-ingest tests
         working-directory: tools/x-ingest
-        run: cargo test --locked --all-targets
+        run: cargo test --all-targets
