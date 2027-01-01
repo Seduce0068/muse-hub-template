@@ -231,3 +231,47 @@ fn test_url_validation_rejects_nfkc_delimiters_and_accepts_ipvfuture() {
     assert!(validate::is_safe_http_url_str("https://[v1.fe80::1]/x"));
     assert!(validate::is_safe_http_url_str("https://例え.jp/x"));
 }
+
+#[test]
+fn test_malformed_jsonl_reports_line_errors() {
+    let temp = TempDir::new("malformed-jsonl");
+    let cases = [
+        "{\"tweet_id\": \"1\"",                // unterminated object
+        "{\"tweet_id\": \"1\"} trailing",     // trailing garbage
+        "{\"a\": \"\\q\"}",                   // invalid escape
+        "{\"a\": \"\\uD800\"}",               // lone surrogate
+        "{\"a\": 1,}",                        // trailing comma
+        "[1,2,]",                             // trailing comma in array
+    ];
+    for (i, bad) in cases.iter().enumerate() {
+        let root = temp.path().join(format!("case-{i}"));
+        fs::create_dir_all(&root).unwrap();
+        write_repo(
+            &root,
+            "`x-knowledge/records.jsonl`\n",
+            &[bad.to_string()],
+            &[],
+            &[],
+        );
+        let (errors, _) = validate::validate_repo(&root);
+        assert!(
+            errors.iter().any(|e| e.contains("records.jsonl:1: JSON不正")),
+            "case {i} should report JSON不正, got: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn test_jsonl_skips_blank_lines() {
+    let temp = TempDir::new("blank-lines");
+    let xk = temp.path().join("x-knowledge");
+    fs::create_dir_all(&xk).unwrap();
+    fs::write(temp.path().join("index.md"), "`x-knowledge/records.jsonl`\n").unwrap();
+    let content = format!("\n{}\n\n", valid_record_full("\"1001\"", "https://x.com/user/status/1001", "[]"));
+    fs::write(xk.join("records.jsonl"), content).unwrap();
+    fs::write(xk.join("tools.jsonl"), "").unwrap();
+    fs::write(xk.join("rejected.jsonl"), "").unwrap();
+    let (errors, counts) = validate::validate_repo(temp.path());
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(counts, (1, 0, 0));
+}
