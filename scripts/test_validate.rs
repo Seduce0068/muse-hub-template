@@ -140,10 +140,10 @@ fn test_rejects_unsafe_url_schemes_and_control_chars() {
     write_repo(temp.path(), "", &records, &tools, &[]);
     let (errors, _) = validate::validate_repo(temp.path());
     let has = |needle: &str| errors.iter().any(|error| error.contains(needle));
-    assert!(has("1: url"), "{:?}", errors);
-    assert!(has("2: extracted_urls"), "{:?}", errors);
-    assert!(has("3: extracted_urls"), "{:?}", errors);
-    assert!(has("org/bad: url"), "{:?}", errors);
+    assert!(has("1: url"), "{errors:?}");
+    assert!(has("2: extracted_urls"), "{errors:?}");
+    assert!(has("3: extracted_urls"), "{errors:?}");
+    assert!(has("org/bad: url"), "{errors:?}");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn test_unhashable_tweet_id_does_not_crash() {
     let rejected = vec!["{\"tweet_id\": {\"bad\": 1}}".to_string()];
     write_repo(temp.path(), "", &[record], &tools, &rejected);
     let (errors, _) = validate::validate_repo(temp.path());
-    assert_eq!(errors.len(), 3, "{:?}", errors);
+    assert_eq!(errors.len(), 3, "{errors:?}");
 }
 
 #[test]
@@ -173,8 +173,7 @@ fn test_duplicate_rejected_tweet_id_reported() {
         errors
             .iter()
             .any(|error| error.contains("rejected 内で tweet_id 重複")),
-        "{:?}",
-        errors
+        "{errors:?}"
     );
 }
 
@@ -189,8 +188,7 @@ fn test_is_safe_http_url_rejects_malformed_ipv6_and_hostless() {
     ] {
         assert!(
             !validate::is_safe_http_url_str(bad),
-            "expected reject: {}",
-            bad
+            "expected reject: {bad}"
         );
     }
     assert!(validate::is_safe_http_url_str("https://[::1]:8443/ok"));
@@ -210,18 +208,15 @@ fn test_index_reference_outside_root_and_missing() {
     let has = |needle: &str| errors.iter().any(|error| error.contains(needle));
     assert!(
         has("index.md の参照先が無い: missing/file.py"),
-        "{:?}",
-        errors
+        "{errors:?}"
     );
     assert!(
         has("index.md の参照がリポジトリ範囲外: ../outside.md"),
-        "{:?}",
-        errors
+        "{errors:?}"
     );
     assert!(
         has("index.md の参照先が無い: scripts/missing.rs"),
-        "{:?}",
-        errors
+        "{errors:?}"
     );
 }
 
@@ -261,9 +256,7 @@ fn test_malformed_jsonl_reports_line_errors() {
         let (errors, _) = validate::validate_repo(&root);
         assert!(
             errors.iter().any(|e| e.contains("records.jsonl:1: JSON不正")),
-            "case {} should report JSON不正, got: {:?}",
-            i,
-            errors
+            "case {i} should report JSON不正, got: {errors:?}"
         );
     }
 }
