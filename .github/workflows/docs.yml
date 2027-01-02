@@ -35,3 +35,15 @@ jobs:
 
       - name: Check generated tool candidates are fresh
         run: python3 scripts/render-tools.py --check
+
+      - name: Run script tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_render_tools.py
+          rustc --edition=2021 --test -O -o "$RUNNER_TEMP/test_validate" scripts/test_validate.rs
+          "$RUNNER_TEMP/test_validate"
+
+      - name: Run x-ingest tests
+        working-directory: tools/x-ingest
+        run: cargo test --all-targets
